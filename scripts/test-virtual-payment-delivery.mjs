@@ -1,8 +1,10 @@
 import { MEMBERSHIP_PLANS } from '../miniapp-uni/word-app1/common/membership-products.js'
 import assert from 'node:assert/strict'
+import { appleQueryResult } from './fixtures/virtual-payment-apple.mjs'
 
 import { normalizeVerifiedWechatDeliveryQueryFact } from '../server/virtual-payment-delivery.mjs'
 import { createVirtualPaymentService } from '../server/virtual-payment-service.mjs'
+import { createVirtualPaymentClient } from '../server/virtual-payment-client.mjs'
 
 const ORDER_NO = 'VPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 const NOW = new Date('2026-09-02T00:00:00.000Z')
@@ -20,7 +22,7 @@ const order = Object.freeze({
   providerTransactionId: 'WXPAY1', paymentStatus: 'paid', entitlementStatus: 'granted',
   deliveryStatus: 'confirming', internalSku: 'membership_30d', productName: '30天学习会员',
   quantity: 1, unitPriceFen: 3000, orderAmountFen: 3000, currency: 'CNY',
-  environment: 'sandbox', wechatEnv: 1, paymentChannel: 'wechat_virtual_payment',
+  environment: 'sandbox', wechatEnv: 1, paymentChannel: 'wechat_virtual_payment', clientPlatform: 'android',
   paidAt: new Date(NOW.getTime() - 3600_000).toISOString(), version: 9
 })
 const query4 = Object.freeze({
@@ -357,6 +359,80 @@ for (const invalid of [
 
 console.log('virtual payment delivery service tests passed')
 
+// Drive the real HTTP client through the existing service. Explicit API errors,
+// invalid JSON and unknown JSON must all query before any further dispatch.
+for (const notifyReply of ['{"errcode":40001,"errmsg":"invalid"}', '{', '{"unknown":true}', '{"errcode":0,"errmsg":"ok"}']) {
+  const calls = []
+  let claims = 0
+  let storedOutcome
+  const client = createVirtualPaymentClient({ env,
+    accessTokenProvider: { async getAccessToken() { return 'local-fake-token' } },
+    async fetch(url, options) {
+      const path = new URL(url).pathname
+      calls.push(path)
+      if (path === '/xpay/notify_provide_goods') {
+        assert.deepEqual(JSON.parse(options.body), { order_id: ORDER_NO, env: 1 })
+        return new Response(notifyReply, { status: 200 })
+      }
+      assert.equal(path, '/xpay/query_order')
+      return new Response(JSON.stringify({ errcode: 0, order: {
+        order_id: ORDER_NO, wx_order_id: 'WXORDER1', wxpay_order_id: 'WXPAY1',
+        status: 2, order_type: 0, order_fee: 3000, paid_fee: 3000,
+        paid_time: query4.paidAtSeconds, provide_time: 0, env_type: 2
+      } }), { status: 200 })
+    }
+  })
+  const store = baseStore({
+    async claimDeliveryWork() { return ++claims === 1
+      ? { action: 'notify', attempt: { operationId: 'b'.repeat(64) } }
+      : queryWork('f'.repeat(64)) },
+    async markDeliveryDispatching() {},
+    async finishDeliveryNotify(_user, _order, _operation, outcome) {
+      storedOutcome = outcome
+      return { deliveryStatus: 'confirming' }
+    },
+    async applyDeliveryQueryFact(_user, _order, fact) {
+      assert.equal(fact.wechatStatus, 2)
+      return { action: 'wait', deliveryStatus: 'confirming', idempotent: false }
+    },
+    async grantTrustedPaidOrderEntitlement() { assert.fail('delivery recovery must not grant membership') }
+  })
+  const service = serviceWith({ store, client })
+  assert.equal((await service.deliverOwnedOrder({ authenticatedUserId: '42', orderNo: ORDER_NO })).deliveryStatus, 'confirming')
+  assert.equal(storedOutcome.kind, 'uncertain')
+  assert.equal((await service.deliverOwnedOrder({ authenticatedUserId: '42', orderNo: ORDER_NO })).deliveryStatus, 'confirming')
+  assert.deepEqual(calls, ['/xpay/notify_provide_goods', '/xpay/query_order'])
+}
+
+// An order already in confirming/uncertain (including the production incident)
+// starts with query arbitration. Unknown/undelivered evidence never authorizes resend.
+for (const [status, outcome] of [[2, 'confirming'], [3, 'manual_review'], [4, 'delivered']]) {
+  const calls = []
+  let queries = 0
+  const store = baseStore({
+    async claimDeliveryWork() { return queryWork('c'.repeat(64)) },
+    async markDeliveryDispatching() { assert.fail('must not redispatch uncertain order') },
+    async finishDeliveryNotify() { assert.fail('no new delivery attempt allowed') },
+    async grantTrustedPaidOrderEntitlement() { assert.fail('membership must remain unchanged') },
+    async applyDeliveryQueryFact(_user, _order, fact) {
+      assert.equal(fact.wechatStatus, status)
+      calls.push('apply')
+      return { action: outcome === 'confirming' ? 'wait' : outcome, deliveryStatus: outcome, idempotent: false }
+    }
+  })
+  const client = {
+    async notifyProvideGoods() { assert.fail('query evidence must not be bypassed') },
+    async queryOrder() {
+      ++queries; calls.push('query')
+      return { ...query4, status, providedAtSeconds: status === 4 ? query4.providedAtSeconds : 0 }
+    }
+  }
+  assert.equal((await serviceWith({ store, client }).deliverOwnedOrder({ authenticatedUserId: '42', orderNo: ORDER_NO })).deliveryStatus, outcome)
+  assert.equal(queries, 1)
+  assert.deepEqual(calls, ['query', 'apply'])
+}
+console.log('notify contract and existing uncertain recovery regression tests passed')
+
 for (const product of MEMBERSHIP_PLANS) for (const environment of ['sandbox', 'production']) {
   const snapshot = { ...order, internalSku: product.internalSku, productName: product.displayName,
     unitPriceFen: product.priceFen, orderAmountFen: product.priceFen,
@@ -368,3 +444,18 @@ for (const product of MEMBERSHIP_PLANS) for (const environment of ['sandbox', 'p
   assert.throws(() => normalizeVerifiedWechatDeliveryQueryFact({ ...query, orderFeeFen: product.priceFen + 1 }, snapshot, options))
 }
 console.log('Monthly/yearly delivery query validation passed.')
+
+for (const product of MEMBERSHIP_PLANS) {
+  const snapshot = { ...order, clientPlatform: 'ios', environment: 'production', wechatEnv: 0,
+    internalSku: product.internalSku, productName: product.displayName, unitPriceFen: product.priceFen, orderAmountFen: product.priceFen }
+  const query = appleQueryResult(snapshot, NOW, { wechatOrderId: snapshot.providerOrderId,
+    wechatPaymentOrderId: snapshot.providerTransactionId, paidAtSeconds: Date.parse(snapshot.paidAt) / 1000 })
+  const options = { queryOperationId: 'e'.repeat(64), querySequence: 1, claimedOrderVersion: snapshot.version, now: NOW.getTime() }
+  const fact = normalizeVerifiedWechatDeliveryQueryFact(query, snapshot, options)
+  assert.equal(fact.orderType, 7)
+  for (const orderType of [0, 1, 8]) assert.throws(() => normalizeVerifiedWechatDeliveryQueryFact({ ...query, orderType }, snapshot, options))
+  for (const invalidOrder of [{ ...snapshot, clientPlatform: 'android' }, { ...snapshot, environment: 'sandbox', wechatEnv: 1 }]) {
+    assert.throws(() => normalizeVerifiedWechatDeliveryQueryFact(query, invalidOrder, options))
+  }
+}
+console.log('Apple delivery query: type 7 preserved for both plans, refund/platform/environment mismatches rejected.')

@@ -1,6 +1,7 @@
 import { membershipProductForSku } from '../miniapp-uni/word-app1/common/membership-products.js'
 import {
   getVirtualPaymentConfig,
+  isVirtualPaymentClientPlatform,
   isVirtualPaymentProductId,
   VIRTUAL_PAYMENT_PRODUCT,
   virtualPaymentProductForPrice,
@@ -9,6 +10,7 @@ import {
 import { normalizeVerifiedWechatDeliveryQueryFact } from './virtual-payment-delivery.mjs'
 import { normalizeVerifiedWechatQueryFact } from './virtual-payment-reconciliation.mjs'
 import { normalizeVirtualPaymentClientRequestId } from './virtual-payment-store.mjs'
+import { safeWechatErrorDiagnostic } from './wechat-login.mjs'
 
 const PAYMENT_CHANNEL = 'wechat_virtual_payment'
 const ALLOWED_CREATE_FIELDS = new Set([
@@ -18,7 +20,6 @@ const ALLOWED_CREATE_FIELDS = new Set([
   'sku',
   'platform'
 ])
-const ALLOWED_PLATFORMS = new Set(['android', 'harmony', 'windows'])
 const ALLOWED_RECONCILE_FIELDS = new Set(['authenticatedUserId', 'orderNo', 'loginCode'])
 const ALLOWED_ENTITLEMENT_FIELDS = new Set(['authenticatedUserId', 'orderNo'])
 const ALLOWED_DELIVERY_FIELDS = new Set(['authenticatedUserId', 'orderNo'])
@@ -71,8 +72,8 @@ function normalizeUserId(value) {
   return numeric.toString()
 }
 
-function normalizePlatform(value) {
-  if (typeof value !== 'string' || !ALLOWED_PLATFORMS.has(value)) {
+function normalizePlatform(value, environment) {
+  if (!isVirtualPaymentClientPlatform(value, environment)) {
     throw createServiceError('Payment platform is unsupported.', 'PAYMENT_PLATFORM_UNSUPPORTED', 400)
   }
   return value
@@ -231,7 +232,7 @@ function assertCompleteLocalPaidOrder(order, config, userId, nowProvider) {
     order.environment !== config.environment ||
     order.wechatEnv !== config.wechatEnv ||
     order.paymentChannel !== PAYMENT_CHANNEL ||
-    !ALLOWED_PLATFORMS.has(order.clientPlatform) ||
+    !isVirtualPaymentClientPlatform(order.clientPlatform, order.environment) ||
     !isCanonicalPaidAt(order.paidAt, nowValue) ||
     !isProviderReference(order.providerOrderId) ||
     !isProviderReference(order.providerTransactionId) ||
@@ -349,7 +350,7 @@ export function createVirtualPaymentService(options = {}) {
     const userId = normalizeUserId(input.authenticatedUserId)
     const clientRequestId = normalizeVirtualPaymentClientRequestId(input.clientRequestId)
     assertAllowedUser(config, userId)
-    const platform = normalizePlatform(input.platform)
+    const platform = normalizePlatform(input.platform, config.environment)
 
     let order
     try {
@@ -550,7 +551,17 @@ export function createVirtualPaymentService(options = {}) {
         openid: paymentSession.openid,
         orderNo: order.orderNo
       })
-    } catch {
+    } catch (error) {
+      try {
+        const line = JSON.stringify({
+          at: new Date().toISOString(), event: 'virtual_payment_query_failed', operation: 'reconcile',
+          orderNo: order.orderNo, environment: config.environment, wechatEnv: config.wechatEnv,
+          ...safeWechatErrorDiagnostic(error, true)
+        })
+        const result = (options.queryDiagnosticLogger || console.error)(line)
+        // Diagnostic sink failures must not change the existing query result.
+        if (result && typeof result.catch === 'function') result.catch(() => {})
+      } catch {}
       throw createServiceError('Wechat payment query is unavailable.', 'PAYMENT_QUERY_UNAVAILABLE', 503)
     }
     let fact
@@ -657,7 +668,8 @@ export function createVirtualPaymentService(options = {}) {
       idempotent: options.idempotent === true,
       confirming: deliveryStatus === 'confirming',
       manualReview: deliveryStatus === 'manual_review',
-      retryable: deliveryStatus === 'retryable_failed'
+      retryable: deliveryStatus === 'retryable_failed',
+      ...(options.retryAfterMs === undefined ? {} : { retryAfterMs: options.retryAfterMs })
     })
   }
 
@@ -761,7 +773,12 @@ export function createVirtualPaymentService(options = {}) {
     }
     if (work.action === 'delivered') return deliveryResponse(input.orderNo, 'delivered', { idempotent: true })
     if (work.action === 'manual_review') return deliveryResponse(input.orderNo, 'manual_review', { idempotent: true })
-    if (work.action === 'wait') return deliveryResponse(input.orderNo, work.order.deliveryStatus, { idempotent: true })
+    if (work.action === 'wait') {
+      const retryAt = Date.parse(work.order.nextRetryAt)
+      const retryAfterMs = work.order.deliveryStatus === 'pending' && Number.isFinite(retryAt)
+        ? Math.max(0, retryAt - deliveryNow().getTime()) : undefined
+      return deliveryResponse(input.orderNo, work.order.deliveryStatus, { idempotent: true, retryAfterMs })
+    }
     if (work.action !== 'query') {
       throw createServiceError('Payment operation failed.', 'PAYMENT_DELIVERY_CONFLICT', 409)
     }

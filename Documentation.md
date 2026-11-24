@@ -1475,3 +1475,8 @@ Integration路径D:/english-app/pictographic-english-app-ui-integration，分支
 当前推荐响应使用basic加parts／explanation专用展示投影，客户端响应原样保留这两项，cacheRemoteWords和普通查询仍只接受basic；专用响应不经普通cloneWord误删字段。补充首页请求的会话快照检查，保留页面请求序号及详情／会员／VOD原逻辑；推荐接口增加no-store，原429不变。不产生推荐词免费权益或第二套词库。
 
 本地接口和安全回归、小程序检查、内容校验及HBuilderX自带Node18发行构建通过；真实编译图安全扫描通过。系统Node24构建不兼容和一次Windows上下文格式错误均已通过调整本地调用解决，未改依赖。新增测试最初有内部对象／投影对象比较错误，修正后通过，失败记录保留。无生产API／数据库／视频连接，真实数据与真机未验收，停在待独立审查，不暂存／提交／推送／合并／部署。详情见docs/development/UI_INTEGRATION_20261014.md。
+
+
+## 2026-11-24 邀请生产发布
+
+生产版本核查发现已上线支付补丁，已在隔离发布分支整合，保留原工作区。 详见docs/INVITATION_PRODUCTION_RELEASE_20261124.md。

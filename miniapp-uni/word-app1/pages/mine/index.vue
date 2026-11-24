@@ -188,7 +188,7 @@ import BottomNav from '../../components/BottomNav.vue'
 import { loginWithWechatPhone } from '../../common/auth-api-client.js'
 import { redeemBookBenefitCode } from '../../common/book-benefit-api-client.js'
 import { clearAuthSession, getAuthSession, captureAuthSession, isAuthSessionCurrent, invalidateAuthSession, subscribeAuthSession } from '../../common/auth-store.js'
-import { getUserEntitlements } from '../../common/user-entitlements-api-client.js'
+import { getUserEntitlements, formatMembershipDate } from '../../common/user-entitlements-api-client.js'
 import { listUserFavorites } from '../../common/user-favorites-api-client.js'
 import { listUserRecentWords } from '../../common/user-recent-words-api-client.js'
 import { fetchWordById, getCachedPublishedRemoteWordById } from '../../common/word-repository.js'
@@ -275,9 +275,9 @@ export default {
     },
     membershipStatusText() {
       const status = this.entitlement ? String(this.entitlement.membershipStatus || 'none') : 'none'
-      if (status === 'active') return '有效'
-      if (status === 'expired') return '已过期'
       if (status === 'cancelled') return '已取消'
+      if (this.membershipActive) return '有效'
+      if (this.membershipExpired) return '已到期'
       return '未开通'
     },
     membershipActive() {
@@ -291,9 +291,7 @@ export default {
       return Boolean(expireAt && Number.isFinite(expireAt.getTime()) && expireAt.getTime() <= Date.now())
     },
     membershipExpireDateText() {
-      if (!this.entitlement || !this.entitlement.membershipExpireAt) return '--'
-      const text = String(this.entitlement.membershipExpireAt).trim()
-      return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '--'
+      return formatMembershipDate(this.entitlement && this.entitlement.membershipExpireAt) || '--'
     },
     membershipSummaryTitle() {
       if (this.membershipActive) return '会员有效期：'
@@ -584,8 +582,7 @@ export default {
       return messages[code] || '服务暂时不可用，请稍后重试。'
     },
     formatBookBenefitDate(value) {
-      const text = String(value || '').trim()
-      return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '请在学习权益中查看'
+      return formatMembershipDate(value) || '请在学习权益中查看'
     },
     async submitBookBenefitRedemption() {
       if (this.bookBenefitRedeeming) return

@@ -1,5 +1,6 @@
 import { MONTHLY_MEMBERSHIP_PRODUCT, LEGACY_MEMBERSHIP_PRODUCT, membershipProductForPrice, membershipPriceText, membershipDays } from './membership-products.js'
 import { createVirtualPaymentApi, paymentError, validatePaymentParams, validateRecoveryPage } from './virtual-payment-api-client.js'
+import { createPaymentDiagnostics } from './virtual-payment-diagnostics.js'
 
 export function purchaseConfirmation(priceText = membershipPriceText(MONTHLY_MEMBERSHIP_PRODUCT), product = MONTHLY_MEMBERSHIP_PRODUCT) {
   const days = membershipDays(product)
@@ -34,8 +35,10 @@ export function recordMessage(record) {
 }
 export function createPurchaseController(options = {}) {
   const api = options.api || createVirtualPaymentApi()
-  const storage = options.storage || { get: (key) => uni.getStorageSync(key), set: (key, value) => uni.setStorageSync(key, value) }
+  const deviceStorage = { get: (key) => uni.getStorageSync(key), set: (key, value) => uni.setStorageSync(key, value) }
+  const storage = options.storage || deviceStorage
   const now = options.now || Date.now
+  const diagnostics = createPaymentDiagnostics(options.diagnosticStorage || deviceStorage, now)
   let visible = true
   let epoch = 0, disposed = false, currentRun = null
   let discoveryIncomplete = false
@@ -149,18 +152,50 @@ export function createPurchaseController(options = {}) {
     const flags = { confirming: 'confirming', manualReview: 'manual_review', retryable: 'retryable_failed' }
     if (typeof value.idempotent !== 'boolean' || Object.entries(flags).some(([flag, status]) =>
       typeof value[flag] !== 'boolean' || value[flag] !== (value.deliveryStatus === status))) throw paymentError('PAYMENT_RESPONSE_INVALID')
+    if (value.retryAfterMs !== undefined &&
+        (value.deliveryStatus !== 'pending' || !Number.isInteger(value.retryAfterMs) ||
+         value.retryAfterMs < 0 || value.retryAfterMs > 2147483647)) throw paymentError('PAYMENT_RESPONSE_INVALID')
     return value
+  }
+  async function observedRequest(owner, record, step, request) {
+    let http
+    try {
+      return await request(details => {
+        http = details
+        diagnostics.record(owner, record, `${step}Http`, details)
+      })
+    } catch (error) {
+      diagnostics.record(owner, record, `${step}Error`, { httpStatus: http?.httpStatus, code: http?.code || error?.code })
+      throw error
+    }
   }
   async function recover(owner, record, run) {
     if (!record.orderNo || !active(owner, run)) return record
-    let order = await api.get(owner, record.orderNo, run)
+    run.onPaymentExit = () => diagnostics.record(owner, record, 'pageExit')
+    let order = await observedRequest(owner, record, 'get', report => api.get(owner, record.orderNo, run, report))
     active(owner, run)
     order = validateSummary(order, record)
     record = savedProduct(record, order)
     if (order.entitlementStatus !== 'granted' && ['pending', 'confirming'].includes(order.paymentStatus)) {
-      order = await api.reconcile(owner, record.orderNo, run)
-      active(owner, run)
-      order = validateReconcile(order, record)
+      let reconcileHttp
+      try {
+        order = await observedRequest(owner, record, 'reconcile', report => api.reconcile(owner, record.orderNo, run, details => {
+          reconcileHttp = details
+          report(details)
+        }))
+        active(owner, run)
+        order = validateReconcile(order, record)
+      } catch (error) {
+        active(owner, run)
+        if (reconcileHttp?.httpStatus !== 409 || error?.code !== 'PAYMENT_ORDER_NOT_RECONCILABLE') throw error
+        // A verified callback may have completed this same order after our GET.
+        // Only a fresh, validated terminal success can resolve this conflict.
+        const latest = await observedRequest(owner, record, 'get', report => api.get(owner, record.orderNo, run, report))
+        active(owner, run)
+        order = validateSummary(latest, record)
+        if (order.paymentStatus !== 'paid' || order.entitlementStatus !== 'granted' || order.deliveryStatus !== 'delivered') throw error
+        record = savedProduct(record, order)
+      }
     }
     if (['closed', 'failed'].includes(order.paymentStatus)) return publish(owner, record, order.paymentStatus)
     if (order.paymentStatus !== 'paid') return publish(owner, record, 'confirming')
@@ -184,7 +219,8 @@ export function createPurchaseController(options = {}) {
     const response = await api.delivery(owner, record.orderNo, run)
     active(owner, run)
     const delivered = validateDelivery(response, record)
-    return publish(owner, record, delivered.deliveryStatus === 'delivered' ? 'delivered' : delivered.deliveryStatus === 'manual_review' ? 'manual_review' : 'granted')
+    record = publish(owner, record, delivered.deliveryStatus === 'delivered' ? 'delivered' : delivered.deliveryStatus === 'manual_review' ? 'manual_review' : 'granted')
+    return delivered.retryAfterMs === undefined ? record : { ...record, retryAfterMs: delivered.retryAfterMs }
   }
   function single(work) {
     if (disposed || !visible) return Promise.resolve()
@@ -192,7 +228,11 @@ export function createPurchaseController(options = {}) {
     const listeners = new Set()
     const run = { epoch, check() { if (disposed || !visible || epoch !== run.epoch) throw STALE },
       onCancel(fn) { listeners.add(fn); return () => listeners.delete(fn) },
-      cancel() { for (const fn of listeners) fn(); listeners.clear() } }
+      cancel() {
+        for (const fn of listeners) fn()
+        listeners.clear()
+        if (run.onPaymentExit) run.onPaymentExit()
+      } }
     currentRun = run
     run.promise = Promise.resolve().then(() => {
       if (disposed || !visible || run.epoch !== epoch) throw STALE
@@ -210,21 +250,35 @@ export function createPurchaseController(options = {}) {
     if (currentRun) { currentRun.cancel(); if (running === currentRun) running = null; currentRun = null }
   }
   async function pay(owner, record, loginCode, run) {
+    run.onPaymentExit = () => diagnostics.record(owner, record, 'pageExit')
     active(owner, run)
     api.assertContext(owner, true)
     if (record.mayHaveInvoked) return recover(owner, record, run)
-    const created = await api.create(owner, record.clientRequestId, loginCode, run, (recordProduct(record) || LEGACY_MEMBERSHIP_PRODUCT).internalSku)
+    const created = await observedRequest(owner, record, 'create', report => api.create(owner, record.clientRequestId,
+      loginCode, run, (recordProduct(record) || LEGACY_MEMBERSHIP_PRODUCT).internalSku, report))
     active(owner, run)
-    if (!created || !/^VP[A-F0-9]{30}$/.test(created.orderNo) || (record.orderNo && created.orderNo !== record.orderNo)) throw paymentError('PAYMENT_RESPONSE_INVALID')
-    record = save(owner, savedProduct({ ...record, orderNo: created.orderNo }, created))
-    validateCreate(created, record, owner)
+    diagnostics.record(owner, record, 'createResponse', {
+      orderNo: created?.orderNo, sku: created?.product?.internalSku, priceFen: created?.product?.priceFen,
+      paymentStatus: created?.paymentStatus, entitlementStatus: created?.entitlementStatus,
+      deliveryStatus: created?.deliveryStatus, hasPaymentParams: Boolean(created?.paymentParams)
+    })
+    try {
+      if (!created || !/^VP[A-F0-9]{30}$/.test(created.orderNo) || (record.orderNo && created.orderNo !== record.orderNo)) throw paymentError('PAYMENT_RESPONSE_INVALID')
+      record = save(owner, savedProduct({ ...record, orderNo: created.orderNo }, created))
+      validateCreate(created, record, owner)
+    } catch (error) {
+      diagnostics.record(owner, record, 'createCheck', { passed: false, code: error?.code })
+      throw error
+    }
+    diagnostics.record(owner, record, 'createCheck', { passed: true })
     if (record.mayHaveInvoked) return recover(owner, record, run)
     if (!['initializing', 'pending'].includes(created.paymentStatus) || created.entitlementStatus !== 'not_ready' || created.deliveryStatus !== 'not_ready') return recover(owner, record, run)
     // Durable write BEFORE entering the native API. A crash after this line is
     // unknown, even when native payment was not actually reached.
     record = publish(owner, { ...record, mayHaveInvoked: true }, 'unknown')
     active(owner, run)
-    const hint = await api.invoke(owner, created.paymentParams, record.orderNo, run, recordProduct(record) || LEGACY_MEMBERSHIP_PRODUCT)
+    const hint = await api.invoke(owner, created.paymentParams, record.orderNo, run,
+      recordProduct(record) || LEGACY_MEMBERSHIP_PRODUCT, (step, details) => diagnostics.record(owner, record, step, details))
     active(owner, run)
     record = publish(owner, record, hint === 'cancelled' ? 'cancelled' : 'unknown')
     return recover(owner, record, run)
@@ -258,6 +312,11 @@ export function createPurchaseController(options = {}) {
       })
     },
     list() { return records(api.context()).slice().reverse() },
+    diagnosticReport(clientRequestId) {
+      let owner
+      try { owner = api.context() } catch (_) { return { status: 'context_unavailable' } }
+      return diagnostics.report(owner, clientRequestId)
+    },
     pause, resume() { if (!disposed) visible = true }, dispose() { pause(); disposed = true },
     query(clientRequestId) {
       return single(async (run) => {

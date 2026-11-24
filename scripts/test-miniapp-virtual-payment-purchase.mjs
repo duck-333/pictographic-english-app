@@ -32,7 +32,7 @@ function harness(overrides = {}) {
   }
   const storage = { get(key) { if (failNextRead) { failNextRead = false; throw new Error('readback failed') } return disk.has(key) ? clone(disk.get(key)) : '' }, set(key, value) { writes++; if (overrides.failWrite === writes || overrides.failWrites) throw new Error('disk full'); disk.set(key, clone(value)); if (overrides.failReadbackOnce) { failNextRead = true; overrides.failReadbackOnce = false } } }
   const controller = createPurchaseController({ api, storage, confirm: async (text) => { confirmations.push(text); return overrides.rejectConfirmation !== true },
-    onEntitlement: () => calls.push('display-granted') })
+    onEntitlement: value => { calls.push('display-granted'); overrides.onEntitlement?.(value) } })
   return { controller, api, calls, confirmations, disk, overrides, order, reopen: () => createPurchaseController({ api, storage, confirm: async () => true }), setOwner: (value) => { current = { ...current, ...value } } }
 }
 {
@@ -496,3 +496,77 @@ for (const endpoint of ['prepare', 'create', 'entitlement', 'refresh', 'delivery
   assert.equal(h.controller.list()[0].priceFen, 3000)
 }
 console.log('Yearly purchase and legacy cache recovery keep the saved product.')
+
+// Callback commits after the first GET but before payment reconciliation.
+// A 409 is never success by itself; exactly one fresh same-order GET decides.
+for (const scenario of ['completed', 'pending', 'granted-only', 'wrong-order', 'other-conflict', 'wrong-http', 'read-failed', 'hidden']) {
+  const h = harness()
+  const conflict = Object.assign(new Error('conflict'), { code: scenario === 'other-conflict' ? 'PAYMENT_ORDER_CONFLICT' : 'PAYMENT_ORDER_NOT_RECONCILABLE' })
+  let gets = 0
+  h.api.get = async (_owner, n) => {
+    h.calls.push('get'); ++gets
+    if (gets === 1) return h.order(n)
+    if (scenario === 'read-failed') throw Object.assign(new Error('network'), { code: 'PAYMENT_NETWORK_UNKNOWN' })
+    if (scenario === 'hidden') h.controller.pause()
+    if (scenario === 'pending') return h.order(n)
+    if (scenario === 'granted-only') return h.order(n, 'paid', 'granted', 'pending')
+    return h.order(scenario === 'wrong-order' ? 'VP' + 'F'.repeat(30) : n, 'paid', 'granted', 'delivered')
+  }
+  h.api.reconcile = async (_owner, _n, _run, report) => {
+    h.calls.push('reconcile')
+    report({ httpStatus: scenario === 'wrong-http' ? 503 : 409, code: conflict.code })
+    throw conflict
+  }
+  h.api.entitlement = async () => assert.fail('callback already grants membership; never regrant')
+  h.api.delivery = async () => assert.fail('do not dispatch on reconciliation conflict')
+  let refreshed = 0
+  const expiry = '2027-01-10T07:07:11.000Z'
+  h.api.refresh = async () => { ++refreshed; h.calls.push('refresh'); return { membershipActive: true, membershipExpireAt: expiry } }
+  let failure
+  try { await h.controller.buy() } catch (error) { failure = error }
+  const record = h.controller.list()[0]
+  if (scenario === 'completed') {
+    assert.equal(failure, undefined)
+    assert.equal(record.hint, 'delivered')
+    assert.equal(refreshed, 1)
+    assert(h.calls.includes('display-granted'))
+    assert.equal(recordMessage(record), '会员已到账')
+  } else {
+    assert.notEqual(record.hint, 'delivered', scenario)
+    assert.equal(refreshed, 0, scenario)
+  }
+  assert.equal(gets, ['other-conflict', 'wrong-http'].includes(scenario) ? 1 : 2, scenario)
+}
+console.log('Reconcile callback-race regression tests passed')
+
+// Execute the real Vue page methods/computed values with the real controller.
+const { readFile } = await import('node:fs/promises')
+const pageUrl = new URL('../miniapp-uni/word-app1/pages/learning-benefits/index.vue', import.meta.url)
+const pageSource = await readFile(pageUrl, 'utf8')
+const pageScript = pageSource.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/^import (\w+) from '[^']+\.vue'\r?\n/gm, 'const $1 = {}\n').replace(/from '([^']+)'/g, (_, path) => `from '${new URL(path, pageUrl).href}'`)
+const pageComponent = (await import(`data:text/javascript,${encodeURIComponent(pageScript)}`)).default
+const actualPage = pageComponent.data()
+for (const [name, fn] of Object.entries(pageComponent.methods)) actualPage[name] = fn.bind(actualPage)
+for (const [name, fn] of Object.entries(pageComponent.computed)) Object.defineProperty(actualPage, name, { get: () => fn.call(actualPage) })
+const pageHarness = harness({ onEntitlement: value => { actualPage.entitlement = value } })
+let pageGets = 0
+pageHarness.api.get = async (_owner, n) => ++pageGets === 1 ? pageHarness.order(n) : pageHarness.order(n, 'paid', 'granted', 'delivered')
+pageHarness.api.reconcile = async (_owner, _n, _run, report) => {
+  report({ httpStatus: 409, code: 'PAYMENT_ORDER_NOT_RECONCILABLE' })
+  throw Object.assign(new Error('callback won'), { code: 'PAYMENT_ORDER_NOT_RECONCILABLE' })
+}
+pageHarness.api.entitlement = async () => assert.fail('must not grant again')
+pageHarness.api.delivery = async () => assert.fail('must not send delivery')
+pageHarness.api.refresh = async () => ({ membershipActive: true, membershipExpireAt: '2027-01-10T07:07:11.000Z' })
+actualPage.purchase = pageHarness.controller
+actualPage.pageVisible = true; actualPage.pageDisposed = false
+actualPage.message = '支付结果尚未确认'
+await actualPage.run(() => pageHarness.controller.buy())
+assert.equal(pageGets, 2)
+assert.equal(actualPage.message, '')
+assert.equal(actualPage.pendingRecord, null)
+assert.equal(actualPage.records[0].hint, 'delivered')
+assert.equal(actualPage.statusText(actualPage.records[0]), '会员已到账')
+assert.equal(actualPage.isFinished(actualPage.records[0]), true)
+assert.equal(actualPage.expiryText, '2027-01-10')
+console.log('Actual Vue page clears pending notice and refreshes expiry after callback/409 race')

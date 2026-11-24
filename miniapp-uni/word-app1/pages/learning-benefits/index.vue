@@ -36,6 +36,12 @@
         <text class="note">{{ statusText(record) }}</text>
         <button v-if="!isFinished(record)" class="secondary" :disabled="busy || !queryAllowed" @tap="query(record)">查询购买结果</button>
         <button v-if="!record.mayHaveInvoked" class="secondary" :disabled="busy || !purchaseAllowed" @tap="buy(record.clientRequestId)">继续未完成的购买</button>
+        <button class="secondary" @tap="viewDiagnostic(record)">查看诊断</button>
+        <button class="secondary" @tap="copyDiagnostic(record)">复制诊断信息</button>
+        <view v-if="diagnosticView && diagnosticView.clientRequestId === record.clientRequestId">
+          <text class="diagnostic-text" :user-select="true">{{ diagnosticView.text }}</text>
+          <button class="secondary" @tap="diagnosticView = null">收起诊断</button>
+        </view>
       </view>
     </view>
   </view>
@@ -45,23 +51,29 @@
 import InvitationCard from '../../components/InvitationCard.vue'
 import { invitationShareMessage } from '../../common/invitation-api-client.js'
 import { MEMBERSHIP_PLANS, MONTHLY_MEMBERSHIP_PRODUCT, membershipProductForPrice, membershipDays, membershipPriceText } from '../../common/membership-products.js'
-import { getAuthSession } from '../../common/auth-store.js'
+import { getAuthSession, subscribeAuthSession } from '../../common/auth-store.js'
 import { createPurchaseController, recordMessage } from '../../common/virtual-payment-purchase.js'
 import { paymentMessage } from '../../common/virtual-payment-api-client.js'
+import { formatMembershipDate } from '../../common/user-entitlements-api-client.js'
 
 export default {
   components: { InvitationCard },
   data() {
     return { loggedIn: false, purchaseAllowed: false, queryAllowed: false, busy: false, records: [], entitlement: null, products: MEMBERSHIP_PLANS, selectedSku: MONTHLY_MEMBERSHIP_PRODUCT.internalSku, monthlyDuration: MONTHLY_MEMBERSHIP_PRODUCT.durationSeconds,
-      availabilityMessage: '', message: '', nextCursor: null, discoveryFailed: false, loadSequence: 0, pageEpoch: 0, pageVisible: true, pageDisposed: false }
+      availabilityMessage: '', message: '', nextCursor: null, discoveryFailed: false, loadSequence: 0, pageEpoch: 0, pageVisible: true, pageDisposed: false,
+      diagnosticView: null }
   },
   computed: {
     selectedProduct() { return this.products.find((p) => p.internalSku === this.selectedSku) || this.products[0] },
     productPriceText() { return membershipPriceText(this.selectedProduct) },
     pendingRecord() { return this.records.find((r) => !['granted', 'delivered', 'manual_review', 'closed', 'failed'].includes(r.hint)) || null },
-    expiryText() { return String((this.entitlement && this.entitlement.membershipExpireAt) || '').slice(0, 10) }
+    expiryText() { return formatMembershipDate(this.entitlement && this.entitlement.membershipExpireAt) }
   },
-  onLoad(options) { this.focusInvitation = options && options.invite === '1' },
+  onLoad(options) {
+    this.focusInvitation = options && options.invite === '1'
+    if (this.unsubscribeDiagnosticSession) return
+    this.unsubscribeDiagnosticSession = subscribeAuthSession(() => { this.diagnosticView = null; this.clearDeliveryRetry() })
+  },
   onReady() { if (this.focusInvitation) uni.pageScrollTo({ selector: '#invitation-section', duration: 200 }) },
   onShareAppMessage(event) { return invitationShareMessage(event, this.$refs && this.$refs.invitationCard) },
   onShow() {
@@ -84,8 +96,18 @@ export default {
     this.purchase.resume()
     this.refresh()
   },
-  onHide() { if (this.$refs && this.$refs.invitationCard) this.$refs.invitationCard.pause(); this.pageVisible = false; this.pageEpoch++; this.loadSequence++; if (this.purchase) this.purchase.pause() },
-  onUnload() { this.pageDisposed = true; this.pageVisible = false; this.pageEpoch++; this.loadSequence++; if (this.purchase) this.purchase.dispose() },
+  onHide() { if (this.$refs && this.$refs.invitationCard) this.$refs.invitationCard.pause(); this.clearDeliveryRetry(); this.diagnosticView = null; this.pageVisible = false; this.pageEpoch++; this.loadSequence++; if (this.purchase) this.purchase.pause() },
+  onUnload() {
+    this.clearDeliveryRetry()
+    this.unsubscribeDiagnosticSession?.()
+    this.unsubscribeDiagnosticSession = null
+    this.diagnosticView = null
+    this.pageDisposed = true
+    this.pageVisible = false
+    this.pageEpoch++
+    this.loadSequence++
+    if (this.purchase) this.purchase.dispose()
+  },
   methods: {
     days: membershipDays,
     price: membershipPriceText,
@@ -98,12 +120,41 @@ export default {
       if (this.pageDisposed || !this.pageVisible) return
       try { this.records = this.purchase.list() } catch (error) { this.records = []; this.message = paymentMessage(error) }
     },
+    diagnosticNotice(title) {
+      try { uni.showToast({ title, icon: 'none' }) } catch (_) {}
+    },
+    viewDiagnostic(record) {
+      if (this.pageDisposed || !this.pageVisible || !record) return
+      this.diagnosticView = null
+      const result = this.purchase.diagnosticReport(record.clientRequestId)
+      if (result.status !== 'ok') {
+        this.diagnosticNotice({
+          not_found: '未找到该订单诊断',
+          read_failed: '诊断缓存读取失败',
+          serialize_failed: '诊断文本生成失败',
+          context_unavailable: '当前账号或环境不可用'
+        }[result.status])
+        return
+      }
+      this.diagnosticView = { clientRequestId: record.clientRequestId, text: result.text }
+      return result.text
+    },
+    copyDiagnostic(record) {
+      const data = this.viewDiagnostic(record)
+      if (!data) return
+      const view = this.diagnosticView
+      const failed = () => {
+        if (this.diagnosticView === view) this.diagnosticNotice('剪贴板写入失败，可查看诊断')
+      }
+      try { uni.setClipboardData({ data, fail: failed }) } catch (_) { failed() }
+    },
     async refresh() {
       if (this.pageDisposed || !this.pageVisible) return
       let load = ++this.loadSequence
       this.loggedIn = Boolean(getAuthSession())
       this.entitlement = null
       this.records = []
+      this.diagnosticView = null
       this.purchaseAllowed = false
       this.queryAllowed = false
       this.availabilityMessage = ''
@@ -121,15 +172,35 @@ export default {
         if (load === this.loadSequence) this.entitlement = entitlement
       } catch (error) { if (load === this.loadSequence) this.availabilityMessage = paymentMessage(error) }
     },
-    async run(operation) {
+    clearDeliveryRetry() {
+      clearTimeout(this.deliveryRetryTimer)
+      this.deliveryRetryTimer = null
+    },
+    scheduleDeliveryRetry(record) {
+      if (!record || record.hint !== 'granted' || !Number.isInteger(record.retryAfterMs)) return
+      const epoch = this.pageEpoch
+      this.deliveryRetryTimer = setTimeout(() => {
+        this.deliveryRetryTimer = null
+        if (this.pageDisposed || !this.pageVisible || epoch !== this.pageEpoch) return
+        // One foreground retry through the existing recovery path. Later failures stay manually retryable.
+        this.run(() => this.purchase.query(record.clientRequestId), false)
+      }, record.retryAfterMs)
+    },
+    async run(operation, allowDeliveryRetry = true) {
       if (this.busy || this.pageDisposed || !this.pageVisible) return
+      this.clearDeliveryRetry()
       const epoch = this.pageEpoch
       const active = () => !this.pageDisposed && this.pageVisible && epoch === this.pageEpoch
       this.loadSequence++
       this.busy = true
       this.message = ''
-      try { await operation() } catch (error) { if (active()) this.message = paymentMessage(error) }
+      let result
+      try {
+        result = await operation()
+        if (active() && allowDeliveryRetry) this.scheduleDeliveryRetry(result)
+      } catch (error) { if (active()) this.message = paymentMessage(error) }
       finally { if (active()) { this.busy = false; this.reloadRecords() } }
+      return result
     },
     discover(cursor = null) {
       const epoch = this.pageEpoch
@@ -171,4 +242,5 @@ export default {
 button[disabled] { opacity: .55; }
 .section-title { font-size: 32rpx; font-weight: 700; margin-bottom: 16rpx; }
 .record { border-top: 1rpx solid #e2edf5; padding-top: 22rpx; margin-top: 22rpx; }
+.diagnostic-text { display: block; margin-top: 16rpx; padding: 16rpx; background: #f4f9ff; font-size: 24rpx; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 </style>

@@ -182,11 +182,16 @@ for (const invalidTransactionId of [123, true, {}, [], 'bad\u0000transaction', '
 assert.deepEqual(await client.notifyProvideGoods({ orderNo: ORDER_NO }), { accepted: true })
 assert.equal(requests[1].url.pathname, '/xpay/notify_provide_goods')
 assert.equal(requests[1].url.searchParams.get('access_token'), ACCESS_TOKEN)
-assert.equal(requests[1].url.searchParams.get('order_id'), ORDER_NO)
-assert.equal(requests[1].url.searchParams.get('env'), '1')
+// Official notify_provide_goods: access_token is a query parameter; order_id and
+// numeric env are Request Payload fields, unlike the former URL-only fixture.
+assert.equal(requests[1].url.searchParams.has('order_id'), false)
+assert.equal(requests[1].url.searchParams.has('env'), false)
+assert.deepEqual(JSON.parse(requests[1].options.body), { order_id: ORDER_NO, env: 1 })
+assert.equal(typeof JSON.parse(requests[1].options.body).env, 'number')
+assert.equal(requests[1].options.headers['Content-Type'], 'application/json; charset=utf-8')
 assert.equal(requests[1].url.searchParams.has('pay_sig'), false)
 assert.equal(requests[1].url.searchParams.has('wx_order_id'), false)
-assert.equal(Object.hasOwn(requests[1].options, 'body'), false)
+assert.equal(Object.hasOwn(requests[1].options, 'body'), true)
 assert.equal(requests[1].options.redirect, 'error')
 
 for (const invalidEnvironment of [1, '2', null, 3, Number.NaN, {}]) {
@@ -225,11 +230,19 @@ for (const testCase of [
   { response: response('', { status: 204 }), succeeds: true },
   { response: response(''), succeeds: true },
   { response: response(' \r\n\t'), succeeds: true },
-  { response: response('{"errcode":40001,"errmsg":"invalid"}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":40001,"errmsg":"invalid"}'), code: 'VIRTUAL_PAYMENT_WECHAT_ERROR' },
+  // The endpoint documents no response payload; an unverified JSON envelope
+  // must not be promoted to delivered based on generic API conventions.
   { response: response('{"errcode":0}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
-  { response: response('<html>proxy</html>'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":0,"errmsg":"ok"}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":0,"unknown":true}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":"0"}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":0,"errmsg":false}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('[]'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":-1,"errmsg":"busy"}'), code: 'VIRTUAL_PAYMENT_WECHAT_ERROR' },
+  { response: response('<html>proxy</html>'), code: 'VIRTUAL_PAYMENT_RESPONSE_INVALID' },
   { response: response('{"unknown":true}'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
-  { response: response('{"errcode":'), code: 'VIRTUAL_PAYMENT_UNEXPECTED_RESPONSE' },
+  { response: response('{"errcode":'), code: 'VIRTUAL_PAYMENT_RESPONSE_INVALID' },
   { response: response('<html>bad gateway</html>', { status: 502 }), code: 'VIRTUAL_PAYMENT_HTTP_ERROR' },
   { response: response('', { status: 429 }), code: 'VIRTUAL_PAYMENT_HTTP_ERROR' },
   { response: response('', { status: 500 }), code: 'VIRTUAL_PAYMENT_HTTP_ERROR' },
@@ -526,7 +539,10 @@ assert.equal(JSON.parse(productionRequests[0].options.body).env, 0)
 assert.equal(productionQueryResult.environment, 'production')
 assert.equal(productionQueryResult.environmentType, 1)
 await productionClient.notifyProvideGoods({ orderNo: ORDER_NO })
-assert.equal(productionRequests[1].url.searchParams.get('env'), '0')
+assert.equal(productionRequests[1].url.searchParams.has('env'), false)
+assert.deepEqual(JSON.parse(productionRequests[1].options.body), { order_id: ORDER_NO, env: 0 })
+assert.equal(typeof JSON.parse(productionRequests[1].options.body).env, 'number')
+assert.deepEqual([...productionRequests[1].url.searchParams.keys()], ['access_token'])
 
 const wrongProductionEnvironmentClient = createVirtualPaymentClient({
   env: productionEnv(), accessTokenProvider: tokenProvider(),
@@ -539,3 +555,14 @@ await expectCode(
   'VIRTUAL_PAYMENT_RESPONSE_INVALID'
 )
 console.log('Virtual payment client tests passed, including native 204 and exact cleanup counts.')
+
+for (const errcode of [40001, -1, 268490002]) {
+  const notify = createVirtualPaymentClient({ env: enabledEnv(), accessTokenProvider: tokenProvider(),
+    async fetch() { return response({ errcode, errmsg: 'access_token=FAKE_PROVIDER_SECRET' }) } })
+  await assert.rejects(notify.notifyProvideGoods({ orderNo: ORDER_NO }), error => {
+    assert.equal(error.code, 'VIRTUAL_PAYMENT_WECHAT_ERROR')
+    assert.equal(error.paymentDiagnostic.wechatErrcode, errcode)
+    assert(!inspect(error).includes('FAKE_PROVIDER_SECRET'))
+    return true
+  })
+}

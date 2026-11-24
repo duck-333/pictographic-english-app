@@ -599,8 +599,29 @@ function getLegacyMembershipIdempotencyKey(sourceId) {
   return `membership_grant:${sourceId}`
 }
 
+function membershipDatesFromAudit(row) {
+  const fallback = {
+    startedAt: formatDate(row.membership_started_at),
+    expireAt: formatDate(row.membership_expire_at)
+  }
+  const audit = safeParseJson(row.membership_time_audit)
+  const canonicalEnd = audit && (audit.effectiveEndAt || audit.membershipExpireAtAfter)
+  const end = new Date(canonicalEnd)
+  if (typeof canonicalEnd !== 'string' || !Number.isFinite(end.getTime())) return fallback
+  const utcEnd = end.toISOString().slice(0, 19).replace('T', ' ')
+  const localEnd = [end.getFullYear(), String(end.getMonth() + 1).padStart(2, '0'), String(end.getDate()).padStart(2, '0')].join('-') +
+    ' ' + [end.getHours(), end.getMinutes(), end.getSeconds()].map(value => String(value).padStart(2, '0')).join(':')
+  const rawEnd = row.membership_expire_at_text
+  if (rawEnd !== utcEnd && rawEnd !== localEnd) return fallback
+  const suffix = rawEnd === utcEnd ? 'Z' : ''
+  const start = row.membership_started_at_text ? new Date(row.membership_started_at_text.replace(' ', 'T') + suffix) : null
+  if (start && !Number.isFinite(start.getTime())) return fallback
+  return { startedAt: start ? start.toISOString() : null, expireAt: end.toISOString() }
+}
+
 function mapEntitlementRow(row) {
   if (!row) return null
+  const membershipDates = membershipDatesFromAudit(row)
   return {
     id: row.id === undefined || row.id === null ? null : String(row.id),
     userId: normalizeString(row.user_id),
@@ -610,8 +631,8 @@ function mapEntitlementRow(row) {
     quotaTotalExpired: toInteger(row.quota_total_expired),
     membershipType: normalizeString(row.membership_type) || 'none',
     membershipStatus: normalizeString(row.membership_status) || 'none',
-    membershipStartedAt: formatDate(row.membership_started_at),
-    membershipExpireAt: formatDate(row.membership_expire_at),
+    membershipStartedAt: membershipDates.startedAt,
+    membershipExpireAt: membershipDates.expireAt,
     lastTransactionId: row.last_transaction_id === undefined || row.last_transaction_id === null ? null : String(row.last_transaction_id),
     createdAt: formatDate(row.created_at),
     updatedAt: formatDate(row.updated_at)
@@ -834,8 +855,15 @@ export function createUserEntitlementStore(options = {}) {
     const [rows] = await connection.execute(
       `SELECT id, user_id, quota_balance, quota_total_granted, quota_total_consumed, quota_total_expired,
               membership_type, membership_status, membership_started_at, membership_expire_at,
-              last_transaction_id, created_at, updated_at
-         FROM ${quoteIdentifier(USER_ENTITLEMENTS_TABLE)}
+              last_transaction_id, created_at, updated_at,
+              DATE_FORMAT(membership_started_at, '%Y-%m-%d %H:%i:%s') AS membership_started_at_text,
+              DATE_FORMAT(membership_expire_at, '%Y-%m-%d %H:%i:%s') AS membership_expire_at_text,
+              (SELECT metadata_json FROM ${quoteIdentifier(ENTITLEMENT_TRANSACTIONS_TABLE)} AS membership_audit
+                WHERE membership_audit.user_id = entitlement.user_id
+                  AND membership_audit.id <= entitlement.last_transaction_id
+                  AND membership_audit.transaction_type IN ('MEMBERSHIP_GRANT', 'MEMBERSHIP_REVOKE', 'LEGACY_MEMBERSHIP_BASELINE')
+                ORDER BY membership_audit.id DESC LIMIT 1${lockClause}) AS membership_time_audit
+         FROM ${quoteIdentifier(USER_ENTITLEMENTS_TABLE)} AS entitlement
         WHERE user_id = ?
         LIMIT 1${lockClause}`,
       [userId]

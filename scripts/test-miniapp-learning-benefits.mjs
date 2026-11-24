@@ -163,7 +163,8 @@ console.log('Yearly selection, original order labels and regular pricing passed.
 
 // The snapshot type is a compatibility marker, not the purchased plan name.
 const mineScript = mine.match(/<script>([\s\S]*?)<\/script>/)[1]
-  .replace(/^import[\s\S]*?from\s+'[^']+'\s*$/gm, '')
+  .replace(/^import \w+ from '[^']+\.vue'\r?\n/gm, '')
+  .replace(/from '([^']+)'/g, (_, path) => "from '" + new URL(path, new URL('pages/mine/index.vue', root)).href + "'")
 const mineComponent = (await import(`data:text/javascript,${encodeURIComponent('const BottomNav = {}, InvitationCard = {}, InvitationNotice = {};\n' + mineScript)}`)).default
 for (const [source, expiry] of [
   ['yearly', '2027-10-30T00:00:00.000Z'],
