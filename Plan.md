@@ -702,3 +702,6 @@
 ## 2026-11-24 邀请生产发布
 
 邀请正式上线进入生产备份、既有支付兼容集成及部署阶段，平台发布尚未完成。 详见docs/INVITATION_PRODUCTION_RELEASE_20261124.md。
+
+## 2026-11-27 生产基线反爬兼容本地完成待复审
+独立工作树content-read-production-compat已移入最小反爬补丁，真实隔离MySQL及邀请/支付/会员时间/前端会话相关回归通过，保持未暂存未提交。下一步独立复审，之后另行安排编译与页面验收；参数、上线候选及部署不在本轮执行。见docs/CONTENT_READ_PRODUCTION_COMPAT_LOCAL_REVIEW.md。

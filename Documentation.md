@@ -1480,3 +1480,6 @@ Integration路径D:/english-app/pictographic-english-app-ui-integration，分支
 ## 2026-11-24 邀请生产发布
 
 生产版本核查发现已上线支付补丁，已在隔离发布分支整合，保留原工作区。 详见docs/INVITATION_PRODUCTION_RELEASE_20261124.md。
+
+## 2026-11-27 文字反爬生产版本兼容本地交付
+在623acf4生产基线上按修改块复用557d1c4反爬实现，未移入master其他差异；生产邀请、支付发货JSON及会员审计时间处理保留。真实隔离MySQL反爬事务、新进程持久化及相关本地回归通过；测试依赖桥修正后支付收尾通过。默认参数不变，51个普通词首次遍历不会触发360词限制。未编译/页面验收、未SSH或部署，未暂存未提交。范围、证据和未验证项见docs/CONTENT_READ_PRODUCTION_COMPAT_LOCAL_REVIEW.md。
