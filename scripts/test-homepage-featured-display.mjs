@@ -6,6 +6,7 @@ import { toBasicWord, toHomepageFeaturedWord } from '../server/word-access-polic
 import { createApiHandler } from '../server/index.mjs'
 import { createWordStore } from '../server/word-store.mjs'
 import { createLocalContentRateLimiter } from '../server/content-rate-limit.mjs'
+import { WORD_SEARCH_LIMIT } from '../miniapp-uni/word-app1/common/word-search.js'
 import { toHomepageFeaturedWord as toClientFeaturedWord } from '../miniapp-uni/word-app1/common/homepage-featured-word.js'
 
 // Isolated test records, never real backend content or a real-data acceptance claim.
@@ -149,7 +150,7 @@ try {
     for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.callback()}
     await Promise.resolve()
   }
-  const definition=new Function('dependencies','with(dependencies){'+script+'}')({...repository,...auth,BottomNav:{},BaxiaotaEntry:{},getUserState:()=>({}),Date:{now:()=>now},setTimeout:fakeTimeout,clearTimeout:fakeClear})
+  const definition=new Function('dependencies','with(dependencies){'+script+'}')({...repository,...auth,WORD_SEARCH_LIMIT,BottomNav:{},BaxiaotaEntry:{},getUserState:()=>({}),Date:{now:()=>now},setTimeout:fakeTimeout,clearTimeout:fakeClear})
   const page=definition.data()
   Object.entries(definition.methods).forEach(([key,value])=>{page[key]=value.bind(page)})
   Object.entries(definition.computed).forEach(([key,value])=>{Object.defineProperty(page,key,{get:value.bind(page)})})

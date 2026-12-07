@@ -14,6 +14,7 @@ import { createVirtualPaymentRoutes } from './virtual-payment-routes.mjs'
 import { createVirtualPaymentMessageRoutes } from './virtual-payment-message-routes.mjs'
 import { createWechatLoginClient } from './wechat-login.mjs'
 import { toBasicWord, toFullWord, toHomepageFeaturedWord, toFeaturedTextWord } from './word-access-policy.mjs'
+import { WORD_SEARCH_LIMIT } from '../miniapp-uni/word-app1/common/word-search.js'
 import { createLocalContentRateLimiter, getContentClientIp } from './content-rate-limit.mjs'
 import { createRuntimeWordStore } from './word-store.mjs'
 import { checkVirtualPaymentDeliverySchema } from '../scripts/check-virtual-payment-delivery-schema.mjs'
@@ -1268,7 +1269,7 @@ export function createApiHandler(options = {}) {
         const words = await store.listWords({
           query,
           publishedOnly: true,
-          limit: 20
+          limit: WORD_SEARCH_LIMIT
         })
         sendJson(res, 200, {
           ok: true,

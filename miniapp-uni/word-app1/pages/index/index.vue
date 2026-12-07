@@ -106,9 +106,9 @@
 
             <view v-else class="panel-section">
               <view class="panel-head">
-                <text class="panel-title">推荐结果</text>
+                <text class="panel-title">搜索结果</text>
                 <text class="panel-hint" v-if="searching">正在查询线上词库</text>
-                <text class="panel-hint" v-else-if="results.length">{{ results.length }} 个</text>
+                <text class="panel-hint" v-else-if="results.length">{{ searchResultCountText }}</text>
                 <text class="panel-hint" v-else>没有匹配结果</text>
               </view>
 
@@ -220,6 +220,7 @@ import {
   normalizeWordQuery
 } from '../../common/word-repository.js'
 import { getAuthSession } from '../../common/auth-store.js'
+import { WORD_SEARCH_LIMIT } from '../../common/word-search.js'
 import { recordUserRecentWord, listUserRecentWords } from '../../common/user-recent-words-api-client.js'
 import {
   addRecentWord,
@@ -260,6 +261,7 @@ export default {
       searchBlurTimer: null,
       interactingWithSearchPanel: false,
       searching: false,
+      searchRequestId: 0,
       missingWord: '',
       results: [],
       searchErrorMessage: '',
@@ -285,6 +287,8 @@ export default {
   onReady() { this.measureGameEntryBounds() },
   onResize() { this.measureGameEntryBounds() },
   onHide() {
+    this.searchRequestId++
+    this.searching = false
     this.stopTodayWordRefresh()
     this.gameEntryActive = false
     this.gameEntryMeasureRequestId++
@@ -301,6 +305,8 @@ export default {
     }
   },
   onUnload() {
+    this.searchRequestId++
+    this.searching = false
     this.stopTodayWordRefresh()
     this.gameEntryActive = false
     this.gameEntryUnloaded = true
@@ -319,6 +325,11 @@ export default {
     },
     showRecentPanel() {
       return !this.normalizedQuery
+    },
+    searchResultCountText() {
+      return this.results.length >= WORD_SEARCH_LIMIT
+        ? `显示前${WORD_SEARCH_LIMIT}条`
+        : `${this.results.length} 个`
     },
     todayWordSummary() {
       if (!this.todayWord) return ''
@@ -525,6 +536,8 @@ export default {
       }
     },
     resetSuggestionState() {
+      this.searchRequestId++
+      this.searching = false
       this.results = []
       this.missingWord = ''
       this.missingDescription = ''
@@ -534,7 +547,9 @@ export default {
       if (!word) return ''
       return `暂未收录“${word}”。`
     },
-    async updateSuggestionState(word) {
+    async updateSuggestionState(word, openExact = false) {
+      const requestId = ++this.searchRequestId
+      this.searching = true
       this.results = []
       this.missingWord = word
       this.missingDescription = this.buildMissingDescription(word)
@@ -542,13 +557,19 @@ export default {
       const requestWord = word
       try {
         const remoteResults = await fetchWords(word)
-        if (this.normalizedQuery !== requestWord) return
+        if (this.searchRequestId !== requestId || this.normalizedQuery !== requestWord) return
         this.results = remoteResults
+        if (openExact) {
+          const exact = remoteResults.find(item => normalizeWordQuery(item.word) === requestWord)
+          if (exact) this.openDetail(exact.id, true, { trustedWord: exact })
+        }
       } catch (error) {
-        if (this.normalizedQuery !== requestWord) return
+        if (this.searchRequestId !== requestId || this.normalizedQuery !== requestWord) return
         this.results = []
         this.searchErrorMessage = '线上词库暂时无法连接，请检查网络后重试。'
         this.missingDescription = this.searchErrorMessage
+      } finally {
+        if (this.searchRequestId === requestId) this.searching = false
       }
     },
     handleQueryInput(event) {
@@ -598,38 +619,17 @@ export default {
       this.searchBlurTimer = null
     },
     async submitSearch() {
-      if (this.searching) return
-
       this.clearSearchBlurTimer()
 
       const word = this.normalizedQuery
       if (!word) {
+        this.resetSuggestionState()
         this.searchPanelOpen = true
         return
       }
 
-      this.searching = true
-      try {
-        let remoteExact = null
-        try {
-          remoteExact = await fetchWordByWord(word)
-        } catch (error) {
-          this.results = []
-          this.searchErrorMessage = '线上词库暂时无法连接，请检查网络后重试。'
-          this.missingDescription = this.searchErrorMessage
-          this.searchPanelOpen = true
-          return
-        }
-        if (remoteExact) {
-          this.openDetail(remoteExact.id, true, { trustedWord: remoteExact })
-          return
-        }
-
-        await this.updateSuggestionState(word)
-        this.searchPanelOpen = true
-      } finally {
-        this.searching = false
-      }
+      this.searchPanelOpen = true
+      await this.updateSuggestionState(word, true)
     },
     clearRecentHistory() {
       if (getAuthSession()) {

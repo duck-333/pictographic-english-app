@@ -806,6 +806,29 @@ async function main() {
     await new Promise((resolve) => productionCustomTokenServer.server.close(resolve))
   }
 
+  const searchServer = await startTestServer({ nodeEnv: 'development' })
+  try {
+    const related = Array.from({ length: 25 }, (_, index) => ({
+      id: `related-${index}`, word: `reaction${index}`, status: 'published', meaning: 'related'
+    }))
+    const exact = { id: 'act', word: 'act', status: 'published', meaning: 'do; action' }
+    const hidden = { id: 'hidden-act', word: 'act', status: 'draft', meaning: 'not public' }
+    await searchServer.store.replaceWords([...related, hidden, exact])
+    const response = await readJson(await fetch(`${searchServer.baseUrl}/api/words?q=%20ACT%20`))
+    assert(response.status === 200, 'search API must succeed')
+    assert(response.body.words.length === 20, 'public search must retain its 20-result limit')
+    assert(response.body.words[0].id === 'act', 'exact word must rank before truncating related matches')
+    assert(!response.body.words.some(word => word.id === 'hidden-act'), 'draft exact match must stay private')
+    const expectedRelated = [...related].sort((left, right) => left.word < right.word ? -1 : left.word > right.word ? 1 : 0)
+      .slice(0, 19).map(word => word.id).join(',')
+    assert(response.body.words.slice(1).map(word => word.id).join(',') === expectedRelated,
+      'related matches must use alphabetical order before truncation')
+    const all = await searchServer.store.listWords({ publishedOnly: false })
+    assert(all.map(word => word.id).join(',') === [...related, hidden, exact].map(word => word.id).join(','),
+      'search ranking must not rewrite storage or reorder the admin inventory')
+  } finally {
+    await new Promise(resolve => searchServer.server.close(resolve))
+  }
   await testMiniappPublishedGuards()
   console.log('Server word API link test passed')
 }
