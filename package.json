@@ -4,6 +4,7 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
+    "test:word-search": "node scripts/test-word-search.mjs",
     "audit": "node scripts/audit-project.mjs",
     "build": "vite build",
     "build:legacy-demo": "vite build",

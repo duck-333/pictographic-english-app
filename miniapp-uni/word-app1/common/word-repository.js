@@ -9,6 +9,7 @@ if (process.env.NODE_ENV === 'development' && typeof require === 'function') {
   DEV_PREVIEW_WORDS = require('./dev-preview-data.js').DEV_PREVIEW_WORDS
 }
 import { toPublicWord } from './public-word.js'
+import { rankWordSearch, WORD_SEARCH_LIMIT } from './word-search.js'
 import { subscribeAuthSession } from './auth-store.js'
 import { getWordApiBaseUrl } from './api-config.js'
 import {
@@ -357,7 +358,7 @@ export function searchWords(query) {
   if (!keyword) {
     return []
   }
-  return getPublishedWordRecords().filter((item) => item.word.toLowerCase().includes(keyword)).map((item) => cloneWord(item))
+  return rankWordSearch(getPublishedWordRecords(), keyword, WORD_SEARCH_LIMIT).map((item) => cloneWord(item))
 }
 
 export function getWordById(id) {
@@ -403,11 +404,12 @@ export function getRelatedWords(word) {
 }
 
 export function fetchWords(query) {
+  if (!normalizeWordQuery(query)) return Promise.resolve([])
   if (!getWordApiBaseUrl()) {
     return Promise.resolve(searchWords(query))
   }
   return fetchServerWords(query)
-    .then((words) => cacheRemoteWords(words))
+    .then((words) => rankWordSearch(cacheRemoteWords(words), query, WORD_SEARCH_LIMIT))
     .catch((error) => {
       throw createRemoteFailure(error, searchWords(query))
     })

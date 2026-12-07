@@ -8,6 +8,7 @@ import {
   normalizeWordRecord,
   validateWordRecord
 } from '../miniapp-uni/word-app1/common/content-schema.js'
+import { rankWordSearch } from '../miniapp-uni/word-app1/common/word-search.js'
 
 const DEFAULT_DATA_PATH = new URL('./local-data/words.json', import.meta.url)
 const RELEASE_ROOT_PATH = fileURLToPath(new URL('../', import.meta.url))
@@ -175,13 +176,6 @@ function getShanghaiDayNumber(value) {
   return Math.floor((date.getTime() + SHANGHAI_UTC_OFFSET_MS) / 86400000)
 }
 
-function matchesQuery(word, query) {
-  const keyword = normalizeWordQuery(query)
-  if (!keyword) return true
-  return [word.id, word.word, word.meaning, word.phonetic, word.level]
-    .some((value) => String(value || '').toLowerCase().includes(keyword))
-}
-
 function normalizePublicText(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -298,9 +292,11 @@ export function createWordStore(options = {}) {
     const payload = await readPayload()
     const allNormalized = payload.words.map((word) => normalizeWordRecord(word))
     const limit = Number(options.limit || 0)
-    const filtered = allNormalized
+    const keyword = normalizeWordQuery(options.query)
+    const candidates = allNormalized
       .filter((word) => (options.publishedOnly === false ? true : word.status === 'published'))
-      .filter((word) => matchesQuery(word, options.query))
+    const matches = keyword ? rankWordSearch(candidates, keyword) : candidates
+    const filtered = matches
       .slice(0, limit > 0 ? limit : undefined)
       .map((word) => clone(
         options.publishedOnly === false
