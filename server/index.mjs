@@ -13,7 +13,7 @@ import { createUserStore } from './user-store.mjs'
 import { createVirtualPaymentRoutes } from './virtual-payment-routes.mjs'
 import { createVirtualPaymentMessageRoutes } from './virtual-payment-message-routes.mjs'
 import { createWechatLoginClient } from './wechat-login.mjs'
-import { toBasicWord, toFullWord, toHomepageFeaturedWord, toFeaturedTextWord } from './word-access-policy.mjs'
+import { toBasicWord, toFullWord, toHomepageFeaturedWord, toFeaturedDetailWord } from './word-access-policy.mjs'
 import { WORD_SEARCH_LIMIT } from '../miniapp-uni/word-app1/common/word-search.js'
 import { createLocalContentRateLimiter, getContentClientIp } from './content-rate-limit.mjs'
 import { createRuntimeWordStore } from './word-store.mjs'
@@ -1364,7 +1364,7 @@ export function createApiHandler(options = {}) {
           }
 
           if (isFeaturedWord) {
-            const fullWord = toFeaturedTextWord(word)
+            const fullWord = toFeaturedDetailWord(word, { includeMedia: Boolean(profile) })
             sendJson(res, 200, {
               ok: true, word: fullWord, access: fullWord.access,
               charged: false, membershipActive: false, remainingQuota: null

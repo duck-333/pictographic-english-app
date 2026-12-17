@@ -14,14 +14,16 @@ import { toFeaturedTextWord, toFullWord } from '../server/word-access-policy.mjs
 
 const secret = 'isolated-featured-text-test-secret'
 const privateUrl = 'https://fixture.invalid/full-lesson.mp4'
+const imageUrl = 'https://fixture.invalid/lesson.png'
 const a = {
   id: 'word-alpha', word: 'alpha', status: 'published', basicMeaning: '基础义', meaning: '完整释义',
   explanation: '完整意象第一行\n完整意象第二行', tip: '完整说明', intro: '完整介绍', pictograph: '文字意象',
   parts: [{ text: 'al', meaning: '拆解说明', targetId: 'word-beta', color: '#123456', videoUrl: privateUrl }],
   examples: [{english:'An alpha example.',chinese:'例句译文',videoUrl:privateUrl}], siblingIds:['word-beta'],
   videoTitle: '讲解标题',
+  illustrationImage: {url:imageUrl,alt:'示意图说明',assetId:'private-asset'},
   videoClips: [{ clipId:'clip-a', videoUrl:privateUrl, url:privateUrl, segmentTitle:'片段标题',
-    focus:'讲解重点',targetPart:'al',note:'片段说明',startSec:4,endSec:9,assetId:'private-asset',psign:'private-token' }],
+    focus:'讲解重点',targetPart:'al',note:'片段说明',startSec:176,endSec:195,assetId:'private-asset',psign:'private-token' }],
   videoSegment: {videoUrl:privateUrl}, video:{url:privateUrl}, video_url:privateUrl,
   fullVideoUrl:privateUrl, fileId:'private-file', playAuth:'private-token',
   richTextHtml:`<video src="${privateUrl}"></video>`, unknownVideo:{url:privateUrl},
@@ -36,11 +38,14 @@ assert.deepEqual(Object.keys(free).sort(),[
   'id','word','meaning','basicMeaning','phonetic','level','group','status','cardType','bookPage','image','updatedAt','access',
   'tip','explanation','intro','pictograph','videoTitle','parts','examples','siblingIds','videoClips'
 ].sort(),'independent text-only top-level whitelist')
-assert.deepEqual(free.videoClips,[{clipId:'clip-a',segmentTitle:'片段标题',focus:'讲解重点',targetPart:'al',note:'片段说明',startSec:4,endSec:9}])
+assert.deepEqual(free.videoClips,[{clipId:'clip-a',segmentTitle:'片段标题',focus:'讲解重点',targetPart:'al',note:'片段说明',startSec:176,endSec:195}])
 assert.equal(JSON.stringify(free).includes(privateUrl),false)
 assert.equal(JSON.stringify(free).includes('private-token'),false)
 assert.deepEqual(free.parts,[{text:'al',meaning:'拆解说明',targetId:'word-beta',color:'#123456'}])
 assert.deepEqual(free.examples,[{english:'An alpha example.',chinese:'例句译文'}])
+assert.equal(toFeaturedTextWord({illustrationImage:a.illustrationImage}).access.mediaLoginRequired,true)
+assert.equal(toFeaturedTextWord({videoClips:a.videoClips}).access.mediaLoginRequired,true)
+assert.ok(!toFeaturedTextWord({explanation:'仅有文字'}).access.mediaLoginRequired)
 assert.equal(toFullWord(a).videoClips[0].videoUrl,privateUrl,'ordinary full projection remains unchanged')
 
 // Execute the actual store module with its readFile import replaced in memory.
@@ -70,6 +75,8 @@ const balances=new Map([['normal',2],['zero',0],['member',0]])
 const ledger=new Map()
 const entitlements={async consumeQuota(input){
   calls++
+  assert.equal(input.protectContentRead,true)
+  if(input.userId==='cooldown')return {reason:'CONTENT_READ_COOLDOWN',retryAfter:90}
   if(ledger.has(input.idempotencyKey))return {allowed:true,reason:'quota_consumed',remainingQuota:balances.get(input.userId),idempotent:true}
   if(input.userId==='member')return {allowed:true,reason:'membership_active',remainingQuota:0}
   if(!balances.get(input.userId))return {allowed:false,remainingQuota:0}
@@ -80,8 +87,8 @@ const limiter=createLocalContentRateLimiter({now:()=>tick,limits:{
   basicIp:{capacity:200,ratePerMinute:60000},fullIp:{capacity:200,ratePerMinute:60000},account:{capacity:200,ratePerMinute:60000}
 }})
 const options={store,userEntitlementStore:entitlements,contentRateLimiter:limiter,jwtSecret:secret,
-  now:()=>currentDate,userStore:{async findUserProfileById(id){return balances.has(id)?{id}:null}},adminApiToken:'isolated-admin'}
-const tokens=Object.fromEntries(['normal','zero','member','missing'].map(id=>[id,createUserSessionToken(id,{jwtSecret:secret,now:()=>currentDate}).token]))
+  now:()=>currentDate,userStore:{async findUserProfileById(id){return balances.has(id)||id==='cooldown'?{id}:null}},adminApiToken:'isolated-admin'}
+const tokens=Object.fromEntries(['normal','zero','member','missing','cooldown'].map(id=>[id,createUserSessionToken(id,{jwtSecret:secret,now:()=>currentDate}).token]))
 const expired=createUserSessionToken('normal',{jwtSecret:secret,now:()=>new Date('2026-10-01T00:00:00Z'),userSessionTtlMs:1000}).token
 let server
 async function openServer(extra={}){
@@ -101,8 +108,14 @@ async function config(ids,manual='',mode='manual'){
   const result=await store.saveHomepageFeaturedConfig({featuredWordIds:ids,mode,manualWordId:manual})
   assert.equal(result.ok,true,JSON.stringify(result.errors))
 }
-function assertFree(result,expected=a){
+function assertNoMedia(body) {
+  for(const value of [privateUrl,imageUrl,'示意图说明','private-token','private-asset','private-file']){
+    assert.equal(JSON.stringify(body).includes(value),false,value)
+  }
+}
+function assertFree(result,expected=a,loggedIn=false){
   assert.equal(result.status,200);assert.equal(result.body.word.id,expected.id)
+  assert.deepEqual(result.body.access,result.body.word.access)
   assert.equal(result.body.word.explanation,expected.explanation)
   assert.equal(result.body.word.meaning,expected.meaning)
   assert.equal(result.body.word.access.canAccessFull,true)
@@ -111,43 +124,79 @@ function assertFree(result,expected=a){
   assert.equal(result.body.word.access.remainingQuota,null);assert.equal(result.body.word.access.membershipActive,false)
   assert.equal(result.body.word.access.membershipType,'none')
   assert.equal(result.body.charged,false);assert.equal(result.body.remainingQuota,null)
-  assert.equal(JSON.stringify(result.body).includes(privateUrl),false)
-  assert.equal(JSON.stringify(result.body).includes('private-token'),false)
+  const {word,access}=result.body
+  assert.equal(word.parts[0].meaning,'拆解说明')
+  assert.equal(word.examples[0].chinese,'例句译文')
+  assert.equal(word.videoClips[0].startSec,176)
+  assert.equal(word.videoClips[0].endSec,195)
+  if(loggedIn){
+    assert.equal(word.videoClips[0].videoUrl,privateUrl)
+    assert.equal(word.illustrationImage.url,imageUrl)
+    assert.equal(word.illustrationImage.alt,'示意图说明')
+    assert.ok(!access.mediaLoginRequired)
+    assert.doesNotMatch(JSON.stringify(word),/private-token|private-asset|private-file|unknownVideo|richTextHtml/)
+  }else{
+    assertNoMedia(result.body)
+    assert.equal(access.mediaLoginRequired,true)
+  }
 }
 try{
   await store.replaceWords(records);await config([a.id,b.id],a.id)
   server=await openServer()
-  for(const user of ['', 'normal','zero','member'])assertFree(await detail(a.id,{auth:user?`Bearer ${tokens[user]}`:''}))
+  for(const user of ['normal','zero','member']){
+    const result=await detail(a.id,{auth:`Bearer ${tokens[user]}`})
+    assertFree(result,a,true)
+  }
+  assertFree(await detail())
   assert.equal(calls,0);assert.equal(ledger.size,0);assert.equal(balances.get('normal'),2)
   const home=await get('/api/homepage/featured-word')
+  assertNoMedia(home.body)
   assertFree(await detail(home.body.word.id))
   const search=await get('/api/words?q=alpha')
+  assertNoMedia(search.body)
   assert.equal(search.body.words[0].access.canAccessFull,false,'search stays basic')
   assertFree(await detail(search.body.words[0].id))
   assertFree(await detail('ALPHA'))
+  for(const id of [home.body.word.id,search.body.words[0].id,'ALPHA']){
+    assertFree(await detail(id,{auth:`Bearer ${tokens.zero}`}),a,true)
+  }
+  assert.equal(calls,0);assert.equal(ledger.size,0)
   for(const id of [b.id,c.id]){
     const ordinary=await detail(id)
     assert.equal(ordinary.body.word.access.canAccessFull,false)
     assert.equal(ordinary.body.word.access.reason,'LOGIN_REQUIRED')
-    assert.equal((await detail(id,{auth:`Bearer ${tokens.zero}`})).body.code,'QUOTA_INSUFFICIENT')
+    const denied=await detail(id,{auth:`Bearer ${tokens.zero}`})
+    assert.equal(denied.body.code,'QUOTA_INSUFFICIENT')
+    assertNoMedia(denied.body)
   }
+  const cooldown=await detail(b.id,{auth:`Bearer ${tokens.cooldown}`})
+  assert.equal(cooldown.status,429);assert.equal(cooldown.body.code,'CONTENT_READ_COOLDOWN')
+  assert.equal(cooldown.headers.get('retry-after'),'90');assertNoMedia(cooldown.body)
   const ordinaryMember=await detail(b.id,{auth:`Bearer ${tokens.member}`})
   assert.equal(ordinaryMember.body.word.videoClips[0].videoUrl,privateUrl)
+  assert.equal(ordinaryMember.body.charged,false)
   assert.equal(ordinaryMember.body.membershipActive,true);assert.equal(ledger.size,0)
   assert.equal((await detail(unpublished.id)).status,404)
-  for(const auth of ['Bearer invalid',`Bearer ${expired}`,'Basic bogus'])assert.ok([401,403].includes((await detail(a.id,{auth})).status))
-  assert.equal((await detail(a.id,{auth:`Bearer ${tokens.missing}`})).status,401)
+  const callsBeforeErrors=calls
+  for(const auth of ['Bearer invalid',`Bearer ${expired}`,'Basic bogus',`Bearer ${tokens.missing}`]){
+    const rejected=await detail(a.id,{auth})
+    assert.ok([401,403].includes(rejected.status));assert.equal(rejected.body.word,undefined)
+  }
   assert.equal((await detail(a.id,{requestId:null})).body.code,'CLIENT_REQUEST_ID_REQUIRED')
   assert.equal((await detail(a.id,{requestId:'!!!'})).body.code,'CLIENT_REQUEST_ID_INVALID')
   assert.equal((await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:null})).status,400)
+  assert.equal((await detail(a.id,{auth:`Bearer ${tokens.member}`,requestId:'!!!'})).body.code,'CLIENT_REQUEST_ID_INVALID')
+  assert.equal(calls,callsBeforeErrors);assert.equal(ledger.size,0)
 
   // A free request leaves no ledger entry; after rotation the SAME id must pay.
   const ordinaryCalls=calls
-  assertFree(await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:'same-visit'}))
+  assertFree(await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:'same-visit'}),a,true)
   assert.equal(calls,ordinaryCalls)
   await config([a.id,b.id],b.id)
   assertFree(await detail(b.id),b)
-  assert.equal((await detail(a.id,{auth:`Bearer ${tokens.zero}`,requestId:'featured-access'})).body.code,'QUOTA_INSUFFICIENT')
+  assertFree(await detail(b.id,{auth:`Bearer ${tokens.zero}`}),b,true)
+  const former=await detail(a.id,{auth:`Bearer ${tokens.zero}`,requestId:'featured-access'})
+  assert.equal(former.body.code,'QUOTA_INSUFFICIENT');assertNoMedia(former.body)
   const paid=await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:'same-visit'})
   assert.equal(paid.body.charged,true);assert.equal(balances.get('normal'),1);assert.equal(ledger.size,1)
   assert.equal(paid.body.word.videoClips[0].videoUrl,privateUrl)
@@ -155,7 +204,7 @@ try{
   assert.equal(replay.body.access.canAccessFull,true);assert.equal(ledger.size,1);assert.equal(balances.get('normal'),1)
   await config([a.id,b.id],a.id)
   const callsBeforeFree=calls
-  assertFree(await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:'same-visit'}))
+  assertFree(await detail(a.id,{auth:`Bearer ${tokens.normal}`,requestId:'same-visit'}),a,true)
   assert.equal(calls,callsBeforeFree,'current free branch precedes even paid ledger replay')
   await config([b.id],b.id)
   assert.equal((await detail(a.id)).body.access.canAccessFull,false,'removed word is ordinary')
@@ -181,6 +230,8 @@ try{
   await config([a.id,b.id],a.id)
   await store.replaceWords([{...a,status:'unpublished'},b,c,unpublished])
   assert.equal((await detail(a.id)).status,404);assertFree(await detail(b.id),b)
+  assert.equal((await detail(a.id,{auth:`Bearer ${tokens.member}`})).status,404)
+  assertFree(await detail(b.id,{auth:`Bearer ${tokens.zero}`}),b,true)
   const newWord={...a,id:'word-delta',word:'delta',explanation:'Delta完整意象'}
   await store.replaceWords([...records,newWord]);await config([a.id,b.id,newWord.id],'','dailyRotation')
   const chosen=new Set()
@@ -194,12 +245,13 @@ try{
   assertFree(await detail(newWord.id),newWord)
 
   // Distinct IP/account admission tests do not need real quota/database stores.
-  for(const [group,auth] of [['fullIp',''],['account',`Bearer ${tokens.normal}`]]){
+  for(const [group,auth] of [['fullIp',''],['fullIp',`Bearer ${tokens.member}`],['account',`Bearer ${tokens.normal}`]]){
     const limitedServer=await openServer({contentRateLimiter:createLocalContentRateLimiter({limits:{[group]:{capacity:1,ratePerMinute:1}}})})
     try{
-      assertFree(await detail(newWord.id,{auth,instance:limitedServer}),newWord)
+      assertFree(await detail(newWord.id,{auth,instance:limitedServer}),newWord,Boolean(auth))
       const blocked=await detail(newWord.id,{auth,instance:limitedServer})
       assert.equal(blocked.status,429);assert.ok(Number(blocked.headers.get('retry-after'))>0)
+      assertNoMedia(blocked.body)
     }finally{await new Promise(resolve=>limitedServer.close(resolve))}
   }
   const noLimiter=await openServer({contentRateLimiter:null})
