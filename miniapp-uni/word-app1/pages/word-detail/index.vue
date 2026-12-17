@@ -179,6 +179,11 @@
           </view>
         </view>
 
+        <view v-if="showFeaturedMediaLogin" class="access-lock-card card">
+          <text class="access-lock-title">{{ featuredMediaLoginText }}</text>
+          <button class="access-lock-button" hover-class="button-pressed" @tap="goMine">去登录</button>
+        </view>
+
         <view v-if="hasVideoData" id="section-video" class="section video-card">
           <view class="video-head">
             <view>
@@ -555,7 +560,7 @@ export default {
       })
     },
     hasVideoData() {
-      return ENABLE_VIDEO_MODULE && this.videoClips.length > 0
+      return ENABLE_VIDEO_MODULE && !this.showFeaturedMediaLogin && this.videoClips.length > 0
     },
     learningTabs() {
       if (!this.word) return []
@@ -733,6 +738,12 @@ export default {
     },
     showAccessLock() {
       return Boolean(this.word && !this.canAccessFullContent)
+    },
+    showFeaturedMediaLogin() {
+      return this.accessReason === 'FEATURED_WORD_FREE' && this.accessInfo.mediaLoginRequired === true
+    },
+    featuredMediaLoginText() {
+      return this.videoClips.length ? '当前未登录，视频片段登录后可播放' : '当前未登录，示意图登录后可查看'
     },
     isLoginRequiredAccess() {
       return this.accessReason === 'LOGIN_REQUIRED'
