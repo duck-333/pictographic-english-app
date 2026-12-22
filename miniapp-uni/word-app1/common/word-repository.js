@@ -20,6 +20,7 @@ import {
   validateWordRecord
 } from './content-schema.js'
 import {
+  createWordDetailClientRequestId,
   fetchServerHomepageFeaturedWord,
   fetchServerWordById,
   fetchServerWords
@@ -329,6 +330,7 @@ function cloneWord(word) {
 }
 
 export {
+  createWordDetailClientRequestId,
   createWordDraft,
   isProductionIllustrationImageUrl,
   normalizeWordQuery,

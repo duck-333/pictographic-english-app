@@ -150,7 +150,8 @@ try {
     for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.callback()}
     await Promise.resolve()
   }
-  const definition=new Function('dependencies','with(dependencies){'+script+'}')({...repository,...auth,WORD_SEARCH_LIMIT,InvitationNotice:{},BottomNav:{},BaxiaotaEntry:{},getUserState:()=>({}),Date:{now:()=>now},setTimeout:fakeTimeout,clearTimeout:fakeClear})
+  const {isBlockedLegacyHistoryId}=await import('../miniapp-uni/word-app1/common/user-store.js')
+  const definition=new Function('dependencies','with(dependencies){'+script+'}')({...repository,...auth,isBlockedLegacyHistoryId,WORD_SEARCH_LIMIT,InvitationNotice:{},BottomNav:{},BaxiaotaEntry:{},getUserState:()=>({}),Date:{now:()=>now},setTimeout:fakeTimeout,clearTimeout:fakeClear})
   const page=definition.data()
   Object.entries(definition.methods).forEach(([key,value])=>{page[key]=value.bind(page)})
   Object.entries(definition.computed).forEach(([key,value])=>{Object.defineProperty(page,key,{get:value.bind(page)})})
@@ -159,6 +160,30 @@ try {
   assert.equal(page.todayWordSummary,asia.explanation.trim())
   assert.deepEqual(page.todayDisplayParts.map(part=>({text:part.text,meaning:part.meaning})),asia.parts.map(part=>({text:part.text,meaning:part.meaning})))
   assert.match(source,/<text v-if="todayWord.phonetic" class="today-phonetic">/)
+  // Recent history uses the public by-ID lookup, even when a session exists.
+  // A current recommendation requires an ID before the server grants free text.
+  for (const signedIn of [false, true]) {
+    auth.clearAuthSession()
+    if (signedIn) auth.saveAuthSession(session('history'))
+    const pendingHistory = page.resolvePublishedHistoryWord(asia.id)
+    const lookup = requests.at(-1)
+    assert.equal(new URL(lookup.url).pathname, '/api/words/Asia')
+    assert.match(lookup.header['X-Client-Request-Id'] || '', /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{7,79}$/)
+    assert.equal(lookup.header.Authorization, undefined)
+    reply(lookup, {...asia, access: {canAccessFull: true, reason: 'FEATURED_WORD_FREE'}})
+    const history = await pendingHistory
+    assert.equal(history.word.id, asia.id)
+    assertBasic(history.word)
+    assertBasic(repository.getCachedPublishedRemoteWordById(asia.id))
+  }
+  const detail = repository.fetchWordById(asia.id, {accessContent: true, clientRequestId: 'visit-stable-1'})
+  assert.equal(requests.at(-1).header['X-Client-Request-Id'], 'visit-stable-1')
+  assert.equal(requests.at(-1).header.Authorization, 'Bearer history')
+  reply(requests.at(-1))
+  await detail
+  auth.clearAuthSession()
+  auth.saveAuthSession(session('B','renewed'))
+
   let opened
   page.openDetail=(...args)=>{opened=args};page.openTodayWord();assert.equal(opened[0],asia.id)
   page.measureGameEntryBounds=()=>{}

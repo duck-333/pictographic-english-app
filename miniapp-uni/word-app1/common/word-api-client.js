@@ -23,6 +23,12 @@ function createWordApiError(message, options = {}) {
   return error
 }
 
+export function createWordDetailClientRequestId() {
+  const timePart = Date.now().toString(36)
+  const randomPart = Math.random().toString(36).slice(2, 10)
+  return `worddetail-${timePart}-${randomPart}`
+}
+
 function normalizeClientRequestId(value) {
   return String(value || '')
     .trim()
@@ -146,8 +152,13 @@ export function fetchServerWordById(id, options = {}) {
   if (!wordId) return Promise.resolve(null)
   const snapshot = captureAuthSession()
   const authorization = options.accessContent ? getOptionalAuthorization(options) : ''
+  // A public history lookup can hit the current featured word, which requires
+  // a request ID too. Only the detail page owns the ID for a billable visit.
+  const publicLookup = !options.accessContent && !options.clientRequestId &&
+    !Object.keys(options.header || {}).some(key => /^(authorization|x-client-request-id)$/i.test(key))
   return requestJson(`/api/words/${encodeURIComponent(wordId)}`, {
     ...options,
+    clientRequestId: publicLookup ? createWordDetailClientRequestId() : options.clientRequestId,
     authorization
   })
     .then((data) => {

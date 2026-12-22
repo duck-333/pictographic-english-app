@@ -312,6 +312,7 @@
 <script>
 import BottomNav from '../../components/BottomNav.vue'
 import {
+  createWordDetailClientRequestId,
   fetchWordById,
   fetchWordByWord,
   getRelatedWords,
@@ -334,12 +335,6 @@ const STANDARD_CARD_TYPE_VALUES = [
   '单词', '单词卡', '词根', '词根卡', '词根/节点', '字母', '字母卡',
   '前缀', '前缀卡', '后缀', '后缀卡', '词源', '词源卡'
 ]
-
-function createWordDetailClientRequestId() {
-  const timePart = Date.now().toString(36)
-  const randomPart = Math.random().toString(36).slice(2, 10)
-  return `worddetail-${timePart}-${randomPart}`
-}
 
 function isQuotaInsufficientError(error) {
   return Boolean(error && error.code === 'QUOTA_INSUFFICIENT')
