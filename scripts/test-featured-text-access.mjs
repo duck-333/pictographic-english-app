@@ -91,6 +91,7 @@ const options={store,userEntitlementStore:entitlements,contentRateLimiter:limite
 const tokens=Object.fromEntries(['normal','zero','member','missing','cooldown'].map(id=>[id,createUserSessionToken(id,{jwtSecret:secret,now:()=>currentDate}).token]))
 const expired=createUserSessionToken('normal',{jwtSecret:secret,now:()=>new Date('2026-10-01T00:00:00Z'),userSessionTtlMs:1000}).token
 let server
+const clipResponses = []
 async function openServer(extra={}){
   const instance=http.createServer(createApiHandler({...options,...extra}))
   instance.listen(0,'127.0.0.1');await once(instance,'listening');return instance
@@ -261,9 +262,49 @@ try{
     assert.equal((await detail(a.id,{instance:noLimiter})).body.access.canAccessFull,false)
   }finally{await new Promise(resolve=>noLimiter.close(resolve))}
   const finalCalls=calls,finalLedger=ledger.size
+  // Load a historical record directly: reading it normalizes twice. Invalid
+  // start times must never turn into a legitimate start at zero.
+  const historical={id:'Athens',word:'Athens',status:'published',meaning:'雅典',
+    videoSegment:{title:'Athens讲解',targetPart:'Athens',startSec:0,endSec:0},videoClips:[]}
+  const invalidTimes=['broken','   ',true,[],{},-3].map(startSec=>({videoUrl:privateUrl,startSec,endSec:8}))
+  const fromZero={videoUrl:privateUrl,clipId:'from-zero',endSec:12}
+  for(const [clips,image,count] of [[[],false,0],[invalidTimes,true,0],[[...invalidTimes,fromZero],false,1]]){
+    const raw={...historical,videoClips:clips,illustrationImage:image?a.illustrationImage:{}}
+    await fsAsync.writeFile(dataPath,JSON.stringify({words:[raw],homepageFeatured:{
+      mode:'manual',featuredWordIds:[raw.id],manualWordId:raw.id}}))
+    const anonymous=await detail(raw.id)
+    assertNoMedia(anonymous.body)
+    assert.equal(anonymous.body.word.videoClips.length,count)
+    assert.equal(Boolean(anonymous.body.access.mediaLoginRequired),image||count>0)
+    assert.equal(Boolean(anonymous.body.access.hasIllustrationImage),image)
+    const signed=await detail(raw.id,{auth:`Bearer ${tokens.zero}`})
+    assert.equal(signed.body.charged,false)
+    assert.equal(signed.body.word.videoClips.length,count)
+    if(count)assert.equal(signed.body.word.videoClips[0].startSec,0)
+    assert.deepEqual(JSON.parse(await fsAsync.readFile(dataPath,'utf8')).words[0],raw)
+  }
+  assert.equal(calls,finalCalls)
+  // Capture actual ordinary and featured API projections for the client below.
+  for(const [fields,expected] of [
+    [{startSec:0,endSec:10},[0,10]], [{startSec:0,endSec:0},null], [{},[5,10]],
+    [{startSec:'broken'},null], [{endSec:'broken'},null], [{startSec:'0.5',endSec:'2.5'},[0.5,2.5]]
+  ]){
+    const clip={videoUrl:privateUrl,start_sec:5,end_sec:10,...fields}
+    const record={...historical,videoClips:[clip]}
+    await store.replaceWords([record,b])
+    await config([b.id],b.id)
+    const ordinary=await detail(record.id,{auth:`Bearer ${tokens.member}`})
+    await config([record.id],record.id)
+    const featured=await detail(record.id,{auth:`Bearer ${tokens.member}`})
+    assert.equal(ordinary.status,200)
+    assert.equal(featured.body.access.reason,'FEATURED_WORD_FREE')
+    assert.equal(Boolean((await detail(record.id)).body.access.mediaLoginRequired),!!expected)
+    clipResponses.push({record,expected,ordinary:ordinary.body,featured:featured.body})
+  }
+  const afterClipCalls=calls
   await fsAsync.writeFile(dataPath,'{invalid json')
   assert.equal((await detail(newWord.id)).status,500,'read failure never grants cached free access')
-  assert.equal(calls,finalCalls);assert.equal(ledger.size,finalLedger)
+  assert.equal(calls,afterClipCalls);assert.equal(ledger.size,finalLedger)
 }finally{
   if(server)await new Promise(resolve=>server.close(resolve))
   await fsAsync.unlink(dataPath).catch(error=>{if(error.code!=='ENOENT')throw error})

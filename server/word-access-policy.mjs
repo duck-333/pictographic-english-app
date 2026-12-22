@@ -1,3 +1,5 @@
+import { isProductionIllustrationImageUrl } from '../miniapp-uni/word-app1/common/content-schema.js'
+
 function cloneObject(value) {
   return JSON.parse(JSON.stringify(value || {}))
 }
@@ -124,12 +126,27 @@ export function toFeaturedTextWord(sourceWord) {
   return toFeaturedDetailWord(sourceWord)
 }
 
+// Evaluate normalized clips before removing URLs. Never probe the remote resource.
+function isFeaturedClip(clip) {
+  if (!isPlainObject(clip)) return false
+  const start = clip.startSec ?? 0
+  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(clip.endSec) || clip.endSec <= start) return false
+  const url = normalizeString(clip.videoUrl)
+  if (!url || /\s/.test(url)) return false
+  const media = url.replace(/^cloud:\/\//i, 'https://')
+  if (process.env.NODE_ENV === 'development') {
+    return /^https:\/\/[^/?#]+/i.test(media) || /^http:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?=[:/?#]|$)/i.test(url)
+  }
+  return isProductionIllustrationImageUrl(media) && !/example\.com/i.test(url)
+}
+
 // The route decides current recommendation and verified login. The store
 // normalizes legacy video fields into videoClips before this projection.
 export function toFeaturedDetailWord(sourceWord, { includeMedia = false } = {}) {
   const source = cloneObject(sourceWord)
-  const clips = Array.isArray(source.videoClips) ? source.videoClips.filter(isPlainObject) : []
+  const clips = Array.isArray(sourceWord?.videoClips) ? sourceWord.videoClips.filter(isFeaturedClip) : []
   const image = isPlainObject(source.illustrationImage) ? source.illustrationImage : {}
+  const hasIllustrationImage = isProductionIllustrationImageUrl(image.url)
   const pickStrings = (record, keys) => Object.fromEntries(keys
     .filter((key) => typeof record[key] === 'string')
     .map((key) => [key, record[key]]))
@@ -148,15 +165,16 @@ export function toFeaturedDetailWord(sourceWord, { includeMedia = false } = {}) 
       ...Object.fromEntries(['startSec', 'endSec'].filter((key) => Number.isFinite(clip[key])).map((key) => [key, clip[key]]))
     }))
   }
-  if (includeMedia && image.url) {
+  if (includeMedia && hasIllustrationImage) {
     word.illustrationImage = pickStrings(image, ['url', 'title', 'alt'])
   }
   const detail = toFullWord(word, {
     reason: 'FEATURED_WORD_FREE', charged: false, chargeAmount: 0,
     remainingQuota: null, membershipActive: false
   })
-  if (!includeMedia && (image.url || clips.some(clip => clip.videoUrl))) {
+  if (!includeMedia && (hasIllustrationImage || clips.length)) {
     detail.access.mediaLoginRequired = true
+    detail.access.hasIllustrationImage = hasIllustrationImage
   }
   return detail
 }
