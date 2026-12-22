@@ -10,7 +10,13 @@ import { createWordStore } from '../server/word-store.mjs'
 import { createApiHandler } from '../server/index.mjs'
 import { createUserSessionToken } from '../server/auth.mjs'
 import { createLocalContentRateLimiter } from '../server/content-rate-limit.mjs'
-import { toFeaturedTextWord, toFullWord } from '../server/word-access-policy.mjs'
+import { toFeaturedTextWord, toFeaturedDetailWord, toFullWord } from '../server/word-access-policy.mjs'
+
+// In a split checkout point WORD_APP_DIR at the compatible client's word-app1.
+const client = process.env.WORD_APP_DIR
+  ? urls.pathToFileURL(path.resolve(process.env.WORD_APP_DIR) + path.sep)
+  : new URL('../miniapp-uni/word-app1/', import.meta.url)
+console.log('Testing detail and client modules from', client.href)
 
 const secret = 'isolated-featured-text-test-secret'
 const privateUrl = 'https://fixture.invalid/full-lesson.mp4'
@@ -90,7 +96,7 @@ const options={store,userEntitlementStore:entitlements,contentRateLimiter:limite
   now:()=>currentDate,userStore:{async findUserProfileById(id){return balances.has(id)||id==='cooldown'?{id}:null}},adminApiToken:'isolated-admin'}
 const tokens=Object.fromEntries(['normal','zero','member','missing','cooldown'].map(id=>[id,createUserSessionToken(id,{jwtSecret:secret,now:()=>currentDate}).token]))
 const expired=createUserSessionToken('normal',{jwtSecret:secret,now:()=>new Date('2026-10-01T00:00:00Z'),userSessionTtlMs:1000}).token
-let server
+let server, signedDetail
 const clipResponses = []
 async function openServer(extra={}){
   const instance=http.createServer(createApiHandler({...options,...extra}))
@@ -147,6 +153,7 @@ try{
   for(const user of ['normal','zero','member']){
     const result=await detail(a.id,{auth:`Bearer ${tokens[user]}`})
     assertFree(result,a,true)
+    if(user==='zero')signedDetail=result.body
   }
   assertFree(await detail())
   assert.equal(calls,0);assert.equal(ledger.size,0);assert.equal(balances.get('normal'),2)
@@ -330,9 +337,9 @@ assert.equal(modal,1);assert.equal(saved,0,'out-of-pool manual selection rejecte
 const storage=new Map(),requests=[]
 globalThis.uni={getStorageSync:key=>storage.get(key),setStorageSync:(key,value)=>storage.set(key,value),removeStorageSync:key=>storage.delete(key),request:options=>{requests.push(options)}}
 try{
-  const auth=await import('../miniapp-uni/word-app1/common/auth-store.js')
+  const auth=await import(new URL('common/auth-store.js',client))
   auth.clearAuthSession()
-  const repository=await import('../miniapp-uni/word-app1/common/word-repository.js')
+  const repository=await import(new URL('common/word-repository.js',client))
   const pending=repository.fetchWordById(a.id,{accessContent:true,clientRequestId:'anonymous-text'})
   assert.equal(requests.at(-1).header.Authorization,undefined)
   requests.at(-1).success({statusCode:200,data:{ok:true,word:free,access:free.access}})
@@ -343,13 +350,188 @@ try{
   assert.equal(cached.access.canAccessFull,false)
   for(const key of ['parts','explanation','videoClips'])assert.equal(Object.hasOwn(cached,key),false)
   assert.equal([...storage.values()].some(value=>JSON.stringify(value).includes(a.explanation)),false)
-  const detailSource=await fsAsync.readFile(new URL('../miniapp-uni/word-app1/pages/word-detail/index.vue',import.meta.url),'utf8')
+  const detailSource=await fsAsync.readFile(new URL('pages/word-detail/index.vue',client),'utf8')
   const detailScript=detailSource.split('<script>')[1].split('</script>')[0]
     .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\r?\n/gm,'').replace('export default','return')
-  const detailPage=new Function('dependencies',`with(dependencies){${detailScript}}`)({...repository,BottomNav:{}})
-  assert.equal(detailPage.computed.canAccessFullContent.call({word:received,accessInfo:received.access}),true)
-  assert.equal(detailPage.computed.fullImageryText.call({word:received}),a.explanation)
-  assert.equal(detailPage.computed.hasPlayableFullVideo.call({hasVideoData:true,activeVideoUrl:''}),false)
+  const publicWords=await import(new URL('common/public-word.js',client))
+  const detailPage=new Function('dependencies',`with(dependencies){${detailScript}}`)({
+    ...repository,...auth,...publicWords,BottomNav:{}
+  })
+  const view=detailPage.data()
+  for(const [name,method] of Object.entries(detailPage.methods))view[name]=method.bind(view)
+  for(const [name,get] of Object.entries(detailPage.computed))Object.defineProperty(view,name,{get:get.bind(view)})
+  view.recordRecentWordView=()=>{}
+  view.refreshFavoriteState=()=>{}
+  const load=view.loadWord
+  view.loadWord=options=>{view.pending=load(options);return view.pending}
+  const login=id=>auth.saveAuthSession({user:{id},token:tokens[id],expiresAt:new Date(Date.now()+60000).toISOString()})
+  const reply=(request,data=signedDetail)=>request.success({statusCode:200,data})
+  const assertLocked=()=>{
+    assert.equal(view.hasIllustrationImage,false)
+    assert.equal(view.hasPlayableVideo,false)
+    assert.equal(view.hasPlayableFullVideo,false)
+    assert.equal(view.currentVideoUrl,'')
+    assertNoMedia(view.word)
+  }
+  try{
+    detailPage.onLoad.call(view,{id:a.id})
+    reply(requests.at(-1),{ok:true,word:received,access:received.access})
+    await view.pending
+    assert.equal(view.canAccessFullContent,true)
+    assert.equal(view.fullImageryText,a.explanation)
+    assert.equal(view.showFeaturedMediaLogin,true)
+    const both='当前未登录，登录后可查看示意图并播放视频片段'
+    assert.equal(view.featuredMediaLoginText,both)
+    assert.equal(view.showAccessLock,false)
+    assert.equal(view.hasVideoData,false)
+    assertLocked()
+    let target
+    uni.reLaunch=options=>{target=options.url}
+    view.goMine()
+    assert.equal(target,'/pages/mine/index')
+
+    const imageOnly=toFeaturedTextWord({id:a.id,word:a.word,status:'published',illustrationImage:a.illustrationImage})
+    const imageLoad=view.loadWord({id:a.id})
+    reply(requests.at(-1),{ok:true,word:imageOnly,access:imageOnly.access})
+    await imageLoad
+    assert.equal(view.showFeaturedMediaLogin,true)
+    assert.equal(view.featuredMediaLoginText,'当前未登录，示意图登录后可查看')
+    assertLocked()
+
+    const loadResponse=async word=>{
+      const load=view.loadWord({id:word.id})
+      reply(requests.at(-1),{ok:true,word,access:word.access})
+      await load
+    }
+    const text={id:'arterial',word:'arterial',meaning:'动脉的',status:'published',bookPage:63}
+    const ghost={clipId:'clip-1',title:'arterial讲解',targetPart:'arterial',startSec:0,endSec:0}
+    const valid={clipId:'one',title:'首段',videoUrl:privateUrl,endSec:8}
+    const other={clipId:'two',title:'次段',videoUrl:'https://fixture.invalid/second.mp4',startSec:40,endSec:52}
+    for(const videoUrl of [privateUrl,'cloud://lessons/clip.mp4','https://localhost/movie','https://user@127.0.0.1/file',
+      'http://127.0.0.1:3349/test.mp4','https://[::1]/file','blob:preview','mock-cloud://preview','https://example.com/file']){
+      const response=toFeaturedTextWord({videoClips:[{...valid,videoUrl}]})
+      assert.equal(Boolean(response.access.mediaLoginRequired),repository.isPlayableMediaUrl(videoUrl),videoUrl)
+    }
+    const invalid=[ghost,{...valid,videoUrl:null},{...valid,videoUrl:''},{...valid,videoUrl:'  '},
+      {assetId:'private-asset',storagePath:'private-file',endSec:4},{videoUrl:privateUrl},
+      {...valid,startSec:-1},{...valid,startSec:8},{...valid,startSec:10},{...valid,endSec:Infinity},
+      {...valid,videoUrl:'http://fixture.invalid/file'},{...valid,videoUrl:'https://example.com/file'}]
+    for(const fields of [{},{videoSegment:ghost,videoClips:[]},{video:{...ghost,focus:'词根',note:'说明'}},
+      ...invalid.map(clip=>({videoClips:[clip]}))]){
+      const raw=schema.normalizeWordRecord({...text,...fields})
+      for(const word of [toFullWord(raw),toFeaturedDetailWord(raw,{includeMedia:true}),toFeaturedTextWord(raw)]){
+        await loadResponse(word)
+        assert.equal(view.word.bookPage,63)
+        assert.equal(view.featuredMediaLoginText,'')
+        assert.equal(view.hasVideoData,false)
+        assert.equal(view.getVideoContext(),null)
+        assert.equal(view.learningTabs.some(tab=>tab.targetId==='section-video'),false)
+        view.openVideoSection() // must not call uni.pageScrollTo
+      }
+    }
+    for(const image of [false,true])for(const video of [false,true]){
+      const raw=schema.normalizeWordRecord({...text,illustrationImage:image?a.illustrationImage:{},
+        videoClips:video?[ghost,valid,...invalid,other]:[ghost],videoSegment:ghost})
+      const anonymous=toFeaturedTextWord(raw)
+      assertNoMedia(anonymous)
+      assert.ok(!JSON.stringify(anonymous).includes(other.videoUrl))
+      assert.equal(anonymous.videoClips.length,video?2:0)
+      assert.equal(Boolean(anonymous.access.mediaLoginRequired),image||video)
+      await loadResponse(anonymous)
+      assertLocked()
+      assert.equal(view.featuredMediaLoginText,image?(video?both:'当前未登录，示意图登录后可查看')
+        :(video?'当前未登录，视频片段登录后可播放':''))
+      for(const word of [toFullWord(raw),toFeaturedDetailWord(raw,{includeMedia:true})]){
+        await loadResponse(word)
+        assert.equal(view.hasIllustrationImage,image)
+        assert.equal(view.hasVideoData,video)
+        if(!video)continue
+        assert.deepEqual(view.displayVideoClips.map(c=>[c.clipId,c.displayTitle,c.index]),[['one','首段',0],['two','次段',1]])
+        assert.equal(view.learningTabs.find(t=>t.targetId==='section-video').hint,'2段')
+        assert.equal(view.activeVideoStart,0)
+        assert.equal(view.currentVideoUrl,privateUrl)
+        view.$nextTick=()=>{}
+        view.selectVideoClip({currentTarget:{dataset:{index:1}}})
+        assert.equal(view.activeVideoStart,40)
+        assert.equal(view.currentVideoUrl,other.videoUrl)
+        view.videoPlaybackMode='full'
+        assert.equal(view.currentVideoInitialTime,0)
+        assert.equal(view.currentVideoUrl,other.videoUrl)
+        uni.showToast=()=>{}
+        view.handleVideoError()
+        assert.equal(view.hasVideoData,true)
+      }
+    }
+    const legacy={...imageOnly,videoClips:[ghost],access:{...imageOnly.access}}
+    delete legacy.access.hasIllustrationImage
+    await loadResponse(legacy)
+    assert.ok(view.showFeaturedMediaLogin)
+    assert.doesNotMatch(view.featuredMediaLoginText,/视频|示意图/)
+    assertLocked()
+    await loadResponse(toFullWord({...text,videoSegment:valid}))
+    assert.equal(view.hasPlayableVideo,true)
+
+    const clientSchema=await import(new URL('common/content-schema.js',client))
+    login('member')
+    for(const {record,expected,ordinary,featured} of clipResponses){
+      for(const data of [ordinary,featured]){
+        const loading=view.loadWord({id:record.id})
+        reply(requests.at(-1),data)
+        await loading
+        assert.equal(view.hasVideoData,!!expected,JSON.stringify(record.videoClips))
+        if(expected)assert.deepEqual([view.activeVideoStart,view.activeVideoEnd],expected)
+      }
+      const twice=normalize=>normalize(JSON.parse(JSON.stringify(normalize(record)))).videoClips[0]
+      const range=clip=>[clip.startSec,clip.endSec]
+      assert.deepEqual(range(twice(clientSchema.normalizeWordRecord)),range(twice(schema.normalizeWordRecord)))
+    }
+    console.log('P2-04: six time cases passed through HTTP, repository and detail for ordinary and featured words')
+    login('zero')
+    const loaded=view.loadWord({id:a.id})
+    assert.equal(requests.at(-1).header.Authorization,`Bearer ${tokens.zero}`)
+    reply(requests.at(-1))
+    await loaded
+    assert.equal(view.showFeaturedMediaLogin,false)
+    assert.equal(view.hasIllustrationImage,true)
+    assert.equal(view.hasPlayableVideo,true)
+    assert.equal(view.hasPlayableFullVideo,true)
+    assert.equal(view.currentVideoUrl,privateUrl)
+    assert.equal(view.currentVideoInitialTime,176)
+    assert.equal(view.effectiveVideoEnd,195)
+    assertNoMedia(repository.getCachedPublishedRemoteWordById(a.id))
+    assertNoMedia([...storage.values()])
+    auth.clearAuthSession()
+    assertLocked()
+
+    const afterLogout=view.loadWord({id:a.id})
+    reply(requests.at(-1),{ok:true,word:received,access:received.access})
+    await afterLogout
+    assert.equal(view.showFeaturedMediaLogin,true)
+    assert.equal(view.featuredMediaLoginText,both)
+    assert.equal(view.hasVideoData,false)
+    assertLocked()
+
+    for(const invalidate of [()=>auth.clearAuthSession(),()=>login('member')]){
+      login('zero')
+      const late=view.loadWord({id:a.id})
+      const request=requests.at(-1)
+      invalidate()
+      reply(request)
+      await late
+      assert.equal(view.word,null)
+      assertLocked()
+      assert.equal(repository.getCachedPublishedRemoteWordById(a.id),null)
+    }
+    const memberLoad=view.loadWord({id:a.id})
+    reply(requests.at(-1))
+    await memberLoad
+    assert.equal(view.hasPlayableVideo,true)
+    login('normal')
+    assertLocked()
+  }finally{
+    detailPage.onUnload.call(view)
+    auth.clearAuthSession()
+  }
 }finally{delete globalThis.uni}
 
-console.log('Featured text: anonymous/normal/member/zero quota; no consume/ledger; entry IDs; Shanghai rotation/manual/unpublish/remove/add; token/request ID/429/no-store; same-ID transitions; actual single-read snapshot; strict text/video projection; read failure; admin pool validation passed (local JSON + memory adapters, no production/DB/VOD).')
+console.log('Featured media passed: anonymous text and login, signed image/clip/full video, zero consumption, rotation/unpublish, auth/limits, ordinary quota/replay/cooldown, cache isolation, logout/switch/late replies (local JSON + memory, no production/DB/VOD).')

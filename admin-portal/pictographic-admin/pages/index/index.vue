@@ -153,9 +153,9 @@
 						</view>
 						<view v-if="isLetterExpanded(group.letter)" class="accordion-body">
 							<view
-								v-for="word in group.words"
-								:key="word.id"
-								:class="['accordion-word-row', hasBatchSelectionToolbar ? 'selectable' : '', selectedId === word.id ? 'active' : '', getEntryType(word)]"
+								v-for="(word, rowIndex) in group.words"
+								:key="word.id + ':' + rowIndex"
+								:class="['accordion-word-row', hasBatchSelectionToolbar ? 'selectable' : '', selectedId === word.id && !hasDuplicateLocalId(word.id) ? 'active' : '', getEntryType(word)]"
 								@click.stop="selectEntry(word.id)"
 							>
 								<view
@@ -172,6 +172,7 @@
 									<view class="entry-title-line">
 										<text class="entry-word">{{ word.word }}</text>
 										<text :class="['entry-type-pill', getEntryType(word)]">{{ entryTypeText(word) }}</text>
+										<text v-if="hasDuplicateLocalId(word.id)" class="status-pill draft">ID 冲突</text>
 									</view>
 									<text class="entry-meaning">{{ word.meaning || '暂无释义' }}</text>
 								</view>
@@ -331,7 +332,7 @@
 				<view class="section-head">
 					<view>
 						<text class="section-title">讲解视频</text>
-						<text class="panel-note">按真实上传流程演练：选文件、校验、上传、生成视频资产信息。当前不写入云端，后续只替换上传接口。</text>
+						<text class="panel-note">已有视频链接可直接填写下方播放地址；更换已有片段时，点击该片段的“编辑”，修改后保存。</text>
 					</view>
 				</view>
 				<view class="video-upload-card">
@@ -340,28 +341,29 @@
 							<text class="native-picker-loading">正在加载文件选择控件...</text>
 						</view>
 						<view class="video-upload-copy">
-							<text class="video-upload-title">{{ videoUpload.fileName || '还没有选择视频' }}</text>
-							<text class="video-upload-note">{{ videoUpload.message }}</text>
+							<text class="video-upload-title">{{ currentVideoRemoteUrl ? '当前视频链接' : (form.video.fileName || videoUpload.fileName || '还没有选择视频') }}</text>
+							<text v-if="currentVideoRemoteUrl" class="video-source-url" selectable>{{ currentVideoRemoteUrl }}</text>
+							<text class="video-upload-note">{{ currentVideoRemoteUrl ? '使用下方填写的播放地址，无需重复上传视频。' : videoUpload.message }}</text>
 						</view>
 					</view>
-					<view class="upload-progress-track">
+					<view v-if="!currentVideoRemoteUrl" class="upload-progress-track">
 						<view class="upload-progress-bar" :style="{ width: videoUpload.progress + '%' }"></view>
 					</view>
 					<view class="video-upload-meta">
 						<text>状态：{{ videoUploadStatusText }}</text>
-						<text>大小：{{ videoUpload.fileSizeLabel || '未选择' }}</text>
-						<text>类型：{{ videoUpload.mimeType || '未知' }}</text>
+						<text v-if="!currentVideoRemoteUrl">大小：{{ videoUpload.fileSizeLabel || '未选择' }}</text>
+						<text v-if="!currentVideoRemoteUrl">类型：{{ videoUpload.mimeType || '未知' }}</text>
 					</view>
 					<video
-						v-if="videoUpload.previewUrl"
+						v-if="videoPreviewSource"
 						ref="adminVideoPreview"
 						class="admin-video-preview"
-						:src="videoUpload.previewUrl"
+						:src="videoPreviewSource"
 						controls
 						@loadedmetadata="handleVideoLoadedMetadata"
 						@timeupdate="handleVideoTimeUpdate"
 					></video>
-					<view v-if="videoUpload.previewUrl" class="video-preview-tools">
+					<view v-if="videoPreviewSource" class="video-preview-tools">
 						<view class="video-time-row">
 							<text>当前：{{ formattedVideoCurrentTime }}</text>
 							<text>总长：{{ formattedVideoDuration }}</text>
@@ -385,7 +387,7 @@
 				<view class="form-grid">
 					<label class="field">
 						<text>当前片段播放地址</text>
-						<input v-model="form.video.url" placeholder="真实上线后这里是 HTTPS 或云存储临时链接" />
+						<input :value="form.video.url" @input="handleVideoUrlInput" placeholder="粘贴可播放的 HTTPS 视频链接" />
 					</label>
 					<label class="field">
 						<text>当前片段标题</text>
@@ -440,7 +442,8 @@
 									<text v-if="clip.targetPart" class="clip-tag">节点：{{ clip.targetPart }}</text>
 								</view>
 								<text v-if="clip.note" class="clip-note">{{ clip.note }}</text>
-								<text class="clip-meta">{{ clip.fileName || clip.url || '手动链接' }} · {{ formatClipTimeRange(clip) }}</text>
+								<text class="clip-meta" selectable>{{ getClipSourceText(clip) }}</text>
+								<text class="clip-meta">片段时间：{{ formatClipTimeRange(clip) }}</text>
 							</view>
 							<view class="clip-buttons">
 								<button class="clip-mini-button" @click="loadVideoClipForEditing(index)">编辑</button>
@@ -1242,6 +1245,9 @@ const seedWords = [{
 	]
 }]
 
+const PENDING_TEXT_FIELDS = ['word', 'entryType', 'cardType', 'phonetic', 'meaning', 'explanation']
+const PENDING_EDIT_FIELDS = [...PENDING_TEXT_FIELDS, 'parts', 'illustrationImage', 'pronunciationAudio', 'videoClips']
+
 function clone(value) {
 	return JSON.parse(JSON.stringify(value))
 }
@@ -1504,7 +1510,7 @@ export default {
 		},
 		visibleSelectableWords() {
 			return this.hasBatchSelectionToolbar
-				? this.filteredWords.filter((item) => item && String(item.id || '').trim())
+				? this.filteredWords.filter((item) => item && String(item.id || '').trim() && !this.hasDuplicateLocalId(item.id))
 				: []
 		},
 		currentBatchSelectedIds() {
@@ -1612,10 +1618,18 @@ export default {
 		},
 		clipDraftHint() {
 			return this.editingClipIndex > -1
-				? '修改标题、焦点、节点、时间或说明后，点击“保存片段修改”。不想改了可以取消编辑。'
+				? '修改播放地址、标题、焦点、节点、时间或说明后，点击“保存片段修改”。不想改了可以取消编辑。'
 				: '先选视频、设开始/结束秒、填好说明，再点击“保存为片段”。保存后的片段会进入下方清单。'
 		},
+		currentVideoRemoteUrl() {
+			const url = String(this.form.video && this.form.video.url || '').trim()
+			return /^https?:\/\//i.test(url) ? url : ''
+		},
+		videoPreviewSource() {
+			return this.getPlayableClipUrl(this.form.video) || this.videoUpload.previewUrl || ''
+		},
 		videoUploadStatusText() {
+			if (this.currentVideoRemoteUrl) return '已填写播放地址，无需上传'
 			const statusMap = {
 				idle: '待选择',
 				ready: '已选择，待上传',
@@ -2565,11 +2579,23 @@ export default {
 		},
 		isWordSelected(word) {
 			const id = String(word && word.id ? word.id : '').trim()
-			return !!id && this.currentBatchSelectedIds.includes(id)
+			return !!id && !this.hasDuplicateLocalId(id) && this.currentBatchSelectedIds.includes(id)
+		},
+		hasDuplicateLocalId(value, source) {
+			const id = String(value || '').trim()
+			const list = (source || this.activeBucket) === 'pending' ? this.pendingWords : this.words
+			return !!id && list.filter((item) => String(item.id || '').trim() === id).length > 1
+		},
+		showDuplicateLocalIdWarning(id) {
+			uni.showToast({ title: `ID ${id} 对应多条本地记录，请先核对备份，原记录均已保留`, icon: 'none' })
 		},
 		toggleWordSelection(word) {
 			const id = String(word && word.id ? word.id : '').trim()
 			if (!id) return
+			if (this.hasDuplicateLocalId(id)) {
+				this.showDuplicateLocalIdWarning(id)
+				return
+			}
 			const selected = this.currentBatchSelectedIds.slice()
 			const index = selected.indexOf(id)
 			if (index >= 0) {
@@ -2630,6 +2656,10 @@ export default {
 			this.selectFromList(id, 'uploaded')
 		},
 		selectFromList(id, source, skipPersist) {
+			if (this.hasDuplicateLocalId(id, source)) {
+				this.showDuplicateLocalIdWarning(id)
+				return
+			}
 			const list = source === 'pending' ? this.pendingWords : this.words
 			const target = list.find((item) => item.id === id)
 			if (!target) return
@@ -2716,12 +2746,23 @@ export default {
 			if (!this.form.id) return false
 			const targetList = this.selectedSource === 'pending' ? this.pendingWords : this.words
 			const index = targetList.findIndex((item) => item.id === this.selectedId)
-			const nextForm = this.selectedSource === 'pending' ? this.normalizePendingWord(this.form) : this.normalizeWord(this.form)
-			if (index > -1) {
-				targetList.splice(index, 1, nextForm)
-			} else {
-				targetList.unshift(nextForm)
+			if (index < 0) {
+				uni.showToast({ title: '原词条未找到，请保留当前编辑并重新选择词条', icon: 'none' })
+				return false
 			}
+			const nextForm = this.selectedSource === 'pending' ? this.normalizePendingWord(this.form) : this.normalizeWord(this.form)
+			if (this.selectedSource === 'pending' && nextForm._providedFields) {
+				// Compare the same row after validation has flushed clip edits. The video
+				// editor itself can just be showing a different clip for preview.
+				const before = this.wordComparisonValue(targetList[index])
+				const after = this.wordComparisonValue(nextForm)
+				for (const field of PENDING_EDIT_FIELDS) {
+					if (JSON.stringify(before[field]) !== JSON.stringify(after[field])) {
+						nextForm._providedFields[field] = 'edited'
+					}
+				}
+			}
+			targetList.splice(index, 1, nextForm)
 			this.selectedId = nextForm.id
 			this.form = clone(nextForm)
 			return true
@@ -2737,18 +2778,32 @@ export default {
 			uni.showToast({ title: '已保存全部草稿', icon: 'success' })
 		},
 		saveCurrentAsDraft() {
+			if (this.serverSync.busy) return
 			if (!this.validateCurrent()) return
-			if (this.selectedSource === 'pending') {
+			const previousForm = clone(this.form)
+			const previousWords = clone(this.words)
+			const previousPendingWords = clone(this.pendingWords)
+			const previousSelectedId = this.selectedId
+			try {
+				if (this.selectedSource === 'pending') {
+					this.persistFormToList()
+					uni.setStorageSync(PENDING_STORAGE_KEY, this.stripRuntimeVideoFields(this.pendingWords))
+					this.saveState = '未上传词条修改已暂存'
+					uni.showToast({ title: '已保存未上传修改', icon: 'success' })
+					return
+				}
+				this.form.status = 'draft'
 				this.persistFormToList()
-				uni.setStorageSync(PENDING_STORAGE_KEY, this.stripRuntimeVideoFields(this.pendingWords))
-				this.saveState = '未上传词条修改已暂存'
-				uni.showToast({ title: '已保存未上传修改', icon: 'success' })
+				uni.setStorageSync(STORAGE_KEY, this.stripRuntimeVideoFields(this.words))
+			} catch (error) {
+				this.form = previousForm
+				this.words = previousWords
+				this.pendingWords = previousPendingWords
+				this.selectedId = previousSelectedId
+				this.saveState = '草稿保存失败，当前编辑已保留'
+				uni.showToast({ title: '草稿保存失败，请先备份当前编辑', icon: 'none' })
 				return
 			}
-			this.form.status = 'draft'
-			this.persistFormToList()
-			if (!this.validateAllWords()) return
-			uni.setStorageSync(STORAGE_KEY, this.stripRuntimeVideoFields(this.words))
 			this.wordDataSource = 'local'
 			this.activeBucket = 'draft'
 			this.ensureLetterExpanded(this.getFirstLetter(this.form) || '#')
@@ -2947,18 +3002,15 @@ export default {
 		normalizePublishIdentityValue(value) {
 			return String(value || '').trim()
 		},
-		normalizeLookupIdentityValue(value) {
-			return this.normalizePublishIdentityValue(value).toLowerCase()
-		},
 		getWordLookupValues(...sources) {
 			const values = []
-			const used = {}
+			const used = new Set()
 			const pushValue = (value) => {
 				const raw = String(value || '').trim()
 				if (!raw) return
 				;[raw, raw.toLowerCase()].forEach((item) => {
-					if (!item || used[item]) return
-					used[item] = true
+					if (!item || used.has(item)) return
+					used.add(item)
 					values.push(item)
 				})
 			}
@@ -2974,31 +3026,18 @@ export default {
 			})
 			return values
 		},
-		hasWordIdentityOverlap(leftSources, rightSources) {
-			const leftKeys = this.getWordLookupValues(...leftSources)
-				.map((value) => this.normalizeLookupIdentityValue(value))
-				.filter(Boolean)
-			if (!leftKeys.length) return false
-			const leftSet = leftKeys.reduce((result, value) => {
-				result[value] = true
-				return result
-			}, {})
-			return this.getWordLookupValues(...rightSources)
-				.map((value) => this.normalizeLookupIdentityValue(value))
-				.some((value) => value && leftSet[value])
-		},
 		findLocalWordIndexByIdentity(...sources) {
-			const lookupKeys = this.getWordLookupValues(...sources)
-				.map((value) => this.normalizeLookupIdentityValue(value))
-				.filter(Boolean)
-			if (!lookupKeys.length) return -1
-			const lookupSet = lookupKeys.reduce((result, value) => {
-				result[value] = true
+			// IDs are case-sensitive primary keys: August and august are separate
+			// entries. Names and server aliases must never select a row to mutate.
+			const id = sources.map((source) => this.normalizePublishIdentityValue(
+				typeof source === 'string' ? source : source && source.id
+			)).find(Boolean)
+			if (!id) return -1
+			const matches = this.words.reduce((result, item, index) => {
+				if (this.normalizePublishIdentityValue(item.id) === id) result.push(index)
 				return result
-			}, {})
-			return this.words.findIndex((item) => this.getWordLookupValues(item)
-				.map((value) => this.normalizeLookupIdentityValue(value))
-				.some((value) => value && lookupSet[value]))
+			}, [])
+			return matches.length === 1 ? matches[0] : -1
 		},
 		isPublishedServerWord(word) {
 			return !!word && String(word.status || '').trim() === 'published'
@@ -3011,7 +3050,8 @@ export default {
 			for (const value of lookupValues) {
 				try {
 					const word = await getPublicWordFromServer(value)
-					if (this.isPublishedServerWord(word)) {
+					if (this.isPublishedServerWord(word) &&
+						this.normalizePublishIdentityValue(word.id) === payload.id) {
 						return { found: true, word }
 					}
 				} catch (error) {
@@ -3023,16 +3063,8 @@ export default {
 			if (query) {
 				try {
 					const words = await searchPublicWordsFromServer(query)
-					const lookupKeys = this.getWordLookupValues(sourceWord, payload)
-						.map((value) => this.normalizeLookupIdentityValue(value))
-						.filter(Boolean)
-					const lookupSet = lookupKeys.reduce((result, value) => {
-						result[value] = true
-						return result
-					}, {})
-					const matched = words.find((item) => this.isPublishedServerWord(item) && this.getWordLookupValues(item)
-						.map((value) => this.normalizeLookupIdentityValue(value))
-						.some((value) => value && lookupSet[value]))
+					const matched = words.find((item) => this.isPublishedServerWord(item) &&
+						this.normalizePublishIdentityValue(item.id) === payload.id)
 					if (matched) {
 						return { found: true, word: matched }
 					}
@@ -3049,13 +3081,14 @@ export default {
 		markLocalWordPublished(localWord, serverWord, options = {}) {
 			const payload = this.buildServerWordPayload(Object.assign({}, clone(localWord || {}), { status: 'published' }))
 			const index = this.findLocalWordIndexByIdentity(localWord, payload, serverWord)
-			if (index < 0) return false
+			if (index < 0) throw new Error('原词条未找到或存在重复 ID，未更新本地发布状态')
+			if (serverWord && this.normalizePublishIdentityValue(serverWord.id) !== payload.id) {
+				throw new Error('服务器返回的词条 ID 与本次发布不一致，未更新本地发布状态')
+			}
 
 			const previousLocal = clone(this.words[index])
-			const selectedMatches = this.selectedSource !== 'pending' && this.hasWordIdentityOverlap(
-				[{ id: this.selectedId }, this.form],
-				[localWord, previousLocal, payload, serverWord]
-			)
+			const selectedMatches = this.selectedSource !== 'pending' &&
+				this.normalizePublishIdentityValue(this.selectedId) === previousLocal.id
 			const next = clone(previousLocal)
 			const canonicalId = this.normalizePublishIdentityValue(
 				(serverWord && serverWord.id) || payload.id || next.id
@@ -3247,18 +3280,22 @@ export default {
 
 			const previousForm = clone(this.form)
 			const previousWords = clone(this.words)
+			const previousSelectedId = this.selectedId
 			const publishedPayload = this.buildServerWordPayload(Object.assign({}, clone(this.form), { status: 'published' }))
 			this.form = this.normalizeWord(Object.assign({}, this.form, {
 				id: publishedPayload.id,
 				word: publishedPayload.word,
 				status: 'published'
 			}))
-			this.persistFormToList()
-			if (!this.validateAllWords()) {
+			// Recheck the final ID before replacing the selected record. A single
+			// publish must not be blocked by unrelated entries in the local cache.
+			if (!this.validateCurrent({ skipVideoClipFlush: true })) {
 				this.form = previousForm
 				this.words = previousWords
+				this.selectedId = previousSelectedId
 				return
 			}
+			this.persistFormToList()
 
 			this.serverSync.busy = true
 			this.serverSync.message = '正在发布当前词条到服务器...'
@@ -3276,6 +3313,7 @@ export default {
 				} else {
 					this.form = previousForm
 					this.words = previousWords
+					this.selectedId = previousSelectedId
 					const message = this.getErrorMessage(result.error || result.verificationError)
 					this.serverSync.message = message
 					this.saveState = '发布当前词条失败'
@@ -3289,6 +3327,7 @@ export default {
 			} catch (error) {
 				this.form = previousForm
 				this.words = previousWords
+				this.selectedId = previousSelectedId
 				if (error && (error.code === 'UNAUTHORIZED' || error.isAuthError)) {
 					this.handleAdminUnauthorized()
 				} else {
@@ -3344,13 +3383,17 @@ export default {
 			if (this.selectedSource === 'pending') {
 				this.persistPendingWords()
 			}
-			if (!this.validateAllWords()) return
-
 			const draftWords = this.words.filter((item) => item.status === 'draft')
 			if (!draftWords.length) {
 				uni.showToast({ title: '当前没有本地草稿', icon: 'none' })
 				return
 			}
+			const conflict = draftWords.find((item) => this.hasDuplicateLocalId(item.id, 'uploaded'))
+			if (conflict) {
+				this.showDuplicateLocalIdWarning(conflict.id)
+				return
+			}
+			if (!this.validateAllWords(draftWords)) return
 
 			const confirmed = await this.confirmServerAction(
 				'发布全部本地草稿到服务器',
@@ -3609,7 +3652,7 @@ export default {
 				result[id] = true
 				return result
 			}, {})
-			return this.activeWords.filter((item) => item && selected[item.id])
+			return this.activeWords.filter((item) => item && selected[item.id] && !this.hasDuplicateLocalId(item.id))
 		},
 		refreshActiveListAfterBatchOperation() {
 			const list = this.activeWords
@@ -3845,6 +3888,11 @@ export default {
 			return status === 'unpublished' || status === 'archived'
 		},
 		validateStatusActionTarget() {
+			if (this.hasDuplicateLocalId(this.selectedId, this.selectedSource) ||
+				this.hasDuplicateLocalId(this.form.id, this.selectedSource)) {
+				this.showDuplicateLocalIdWarning(this.form.id)
+				return false
+			}
 			if (!String(this.form.id || '').trim()) {
 				uni.showToast({ title: '请先填写单词 ID', icon: 'none' })
 				return false
@@ -3856,6 +3904,11 @@ export default {
 			return true
 		},
 		validateCurrent(options = {}) {
+			const currentList = this.selectedSource === 'pending' ? this.pendingWords : this.words
+			if (this.selectedId && !currentList.some((item) => item.id === this.selectedId)) {
+				uni.showToast({ title: '原词条未找到，请保留当前编辑并重新选择词条', icon: 'none' })
+				return false
+			}
 			if (!String(this.form.id || '').trim()) {
 				uni.showToast({ title: '请先填写单词 ID', icon: 'none' })
 				return false
@@ -3891,20 +3944,21 @@ export default {
 			}
 			const id = String(this.form.id).trim()
 			const word = String(this.form.word).trim()
-			if (!this.startsWithEnglish(id) || !this.startsWithEnglish(word)) {
-				uni.showToast({ title: '单词和 ID 必须以英文字母开头', icon: 'none' })
+			if (!this.hasValidEntryStart(id) || !this.hasValidEntryStart(word)) {
+				uni.showToast({ title: '单词和 ID 应以英文字母或“-字母”开头', icon: 'none' })
 				return false
 			}
 			const targetList = this.selectedSource === 'pending' ? this.pendingWords : this.words
+			const selectedIndex = targetList.findIndex((item) => item.id === this.selectedId)
 			const duplicate = this.isHiddenAdminStatus(this.form.status)
 				? null
-				: targetList.find((item) =>
+				: targetList.find((item, index) =>
 					String(item.id || '').trim() === id &&
-					String(item.id || '').trim() !== String(this.selectedId || '').trim() &&
+					index !== selectedIndex &&
 					!this.isHiddenAdminStatus(item.status)
 				)
 			if (duplicate) {
-				uni.showToast({ title: '单词 ID 已存在', icon: 'none' })
+				uni.showToast({ title: `单词 ID 已存在：${id}`, icon: 'none' })
 				return false
 			}
 			const illustrationResult = this.validateIllustrationImage(this.form)
@@ -3922,9 +3976,9 @@ export default {
 			}
 			return true
 		},
-		validateAllWords() {
-			const seen = {}
-			for (const item of this.words) {
+		validateAllWords(records = this.words) {
+			const seen = new Set()
+			for (const item of records) {
 				if (this.isHiddenAdminStatus(item.status)) continue
 				const id = String(item.id || '').trim()
 				const word = String(item.word || '').trim()
@@ -3932,12 +3986,12 @@ export default {
 					uni.showToast({ title: '存在未填完整的词条', icon: 'none' })
 					return false
 				}
-				if (!this.startsWithEnglish(id) || !this.startsWithEnglish(word)) {
-					uni.showToast({ title: '词条必须以英文字母开头', icon: 'none' })
+				if (!this.hasValidEntryStart(id) || !this.hasValidEntryStart(word)) {
+					uni.showToast({ title: '词条和 ID 应以英文字母或“-字母”开头', icon: 'none' })
 					return false
 				}
-				if (seen[id]) {
-					uni.showToast({ title: '存在重复单词 ID', icon: 'none' })
+				if (seen.has(id)) {
+					uni.showToast({ title: `存在重复单词 ID：${id}`, icon: 'none' })
 					return false
 				}
 				const illustrationResult = this.validateIllustrationImage(item)
@@ -3950,7 +4004,7 @@ export default {
 					uni.showToast({ title: videoResult.message, icon: 'none' })
 					return false
 				}
-				seen[id] = true
+				seen.add(id)
 			}
 			return true
 		},
@@ -4009,12 +4063,12 @@ export default {
 			if (!cardType) return false
 			return STANDARD_CARD_TYPE_VALUES.indexOf(cardType.toLowerCase()) === -1
 		},
-		startsWithEnglish(value) {
-			return /^[a-z]/i.test(String(value || '').trim())
+		hasValidEntryStart(value) {
+			return /^-?[a-z]/i.test(String(value || '').trim())
 		},
 		getFirstLetter(item) {
 			const source = String(item.word || item.id || '').trim()
-			const first = source.charAt(0).toUpperCase()
+			const first = source.replace(/^-/, '').charAt(0).toUpperCase()
 			return LETTERS.indexOf(first) > -1 ? first : ''
 		},
 		applyKeywordSearch() {
@@ -4085,6 +4139,33 @@ export default {
 				this.$set(this.form, 'videoClips', [])
 			}
 		},
+		handleVideoUrlInput(event) {
+			this.ensureVideoObject()
+			const nextUrl = String(event && event.detail && event.detail.value !== undefined
+				? event.detail.value : (event && event.target && event.target.value) || '')
+			const previousUrl = String(this.form.video.url || '').trim()
+			this.$set(this.form.video, 'url', nextUrl)
+			if (nextUrl.trim() === previousUrl) return
+			this.cancelVideoUploadTimer()
+			this.stopUserVideoPreview(false)
+			this.releaseVideoPreview()
+			// A replacement URL belongs to a new source. Keep its teaching text and
+			// times, but do not carry the previous file's assets or local preview.
+			;['fileName', 'file_name', 'assetId', 'asset_id', 'videoId', 'video_id',
+				'provider', 'storagePath', 'storage_path', 'mimeType', 'mime_type', 'size',
+				'uploadStatus', 'upload_status', 'uploadedAt', 'uploaded_at',
+				'localPreviewUrl', 'local_preview_url'].forEach((field) => this.$set(this.form.video, field, ''))
+			this.$set(this.form.video, 'videoUrl', nextUrl.trim())
+			this.$set(this.form.video, 'video_url', nextUrl.trim())
+			this.videoUpload = {
+				status: 'idle', progress: 0, fileName: '', fileSizeLabel: '', mimeType: '',
+				message: '可填写视频链接，或选择一个本地视频文件。', previewUrl: ''
+			}
+			this.resetVideoPreviewState()
+			this.saveState = this.editingClipIndex > -1
+				? '播放地址已修改，请保存片段修改'
+				: '播放地址已修改，请保存片段或当前词条'
+		},
 		hasVideoClipPayload(video) {
 			return !!(video && (video.url || video.assetId || video.storagePath || video.localPreviewUrl))
 		},
@@ -4123,6 +4204,11 @@ export default {
 		getClipDisplayTitle(clip) {
 			if (!clip) return '未命名片段'
 			return clip.title || this.getDefaultClipTitle(clip)
+		},
+		getClipSourceText(clip) {
+			const url = String(clip && clip.url || '').trim()
+			if (/^https?:\/\//i.test(url)) return `播放地址：${url}`
+			return clip && clip.fileName ? `本地视频：${clip.fileName}` : '尚未填写播放地址'
 		},
 		getClipFocusLine(clip) {
 			const pieces = []
@@ -4168,7 +4254,9 @@ export default {
 				clipId: existingClip && existingClip.clipId ? existingClip.clipId : this.buildVideoClipId(),
 				title: hasOwnTitle ? video.title : this.getDefaultClipTitle(video)
 			}), 0)
-			if (existingClip && existingClip.localPreviewUrl) {
+			if (/^https?:\/\//i.test(clip.url)) {
+				clip.localPreviewUrl = ''
+			} else if (existingClip && clip.url === existingClip.url && existingClip.localPreviewUrl) {
 				clip.localPreviewUrl = existingClip.localPreviewUrl
 			} else if (this.videoUpload && /^(blob:|data:|https?:\/\/)/i.test(String(this.videoUpload.previewUrl || ''))) {
 				// 开发态本地预览地址：blob/data 只在后台当前会话有效，正式上线必须替换为云端 HTTPS 地址。
@@ -4261,6 +4349,8 @@ export default {
 			}
 		},
 		getPlayableClipUrl(clip) {
+			const directUrl = String(clip && clip.url ? clip.url : '').trim()
+			if (/^https?:\/\//i.test(directUrl)) return directUrl
 			const localUrl = String(clip && clip.localPreviewUrl ? clip.localPreviewUrl : '').trim()
 			if (/^(blob:|data:|https?:\/\/)/i.test(localUrl)) return localUrl
 			const url = String(clip && clip.url ? clip.url : '').trim()
@@ -4403,7 +4493,7 @@ export default {
 			if (this.form.videoClips.length) {
 				this.syncPrimaryVideoFromClips(this.form)
 			} else {
-				this.form.video = this.emptyVideoObject()
+				this.clearVideoAsset()
 			}
 			this.saveState = '已移除视频片段'
 		},
@@ -4835,6 +4925,11 @@ export default {
 			this.videoUpload.message = '上传演练完成：字段已写入当前词条，正式接云时会把 mock-cloud 替换成真实 HTTPS/云文件地址。'
 			this.saveState = '视频资产已写入当前词条'
 		},
+		clearLegacyVideoFields(word) {
+			;['videoSegment', 'video_segment', 'video_clips', 'clips', 'videoUrl', 'video_url',
+				'fullVideoUrl', 'full_video_url', 'videoId', 'video_id', 'assetId', 'asset_id',
+				'storagePath', 'storage_path'].forEach((key) => { delete word[key] })
+		},
 		clearVideoAsset() {
 			this.cancelVideoUploadTimer()
 			this.stopUserVideoPreview(false)
@@ -4849,6 +4944,11 @@ export default {
 			this.editingClipIndex = -1
 			this.form.video = this.emptyVideoObject()
 			this.$set(this.form, 'videoClips', [])
+			this.clearLegacyVideoFields(this.form)
+			if (this.selectedSource === 'pending') {
+				// Discard the previous record's sources, keeping any clips added after this click.
+				this.form._providedFields = { ...this.form._providedFields, resetVideo: true, videoClips: true }
+			}
 			previewUrls.forEach((url) => this.releaseVideoPreview(url))
 			this.videoUpload = {
 				status: 'idle',
@@ -5077,8 +5177,8 @@ export default {
 		normalizeVideoClip(raw, index) {
 			const source = raw || {}
 			const hasOwn = (key) => Object.prototype.hasOwnProperty.call(source, key)
-			const startSec = Number(source.startSec !== undefined ? source.startSec : source.start_sec)
-			const endSec = Number(source.endSec !== undefined ? source.endSec : source.end_sec)
+			const start = source.startSec != null ? source.startSec : source.start_sec
+			const end = source.endSec != null ? source.endSec : source.end_sec
 			const videoSize = Number(source.size)
 			const rawUrl = hasOwn('url')
 				? source.url
@@ -5102,8 +5202,8 @@ export default {
 				localPreviewUrl: /^(blob:|data:|https?:\/\/)/i.test(String(source.localPreviewUrl || source.local_preview_url || ''))
 					? String(source.localPreviewUrl || source.local_preview_url).trim()
 					: '',
-				startSec: source.startSec === '' || source.start_sec === '' || (source.startSec === undefined && source.start_sec === undefined) || Number.isNaN(startSec) ? '' : startSec,
-				endSec: source.endSec === '' || source.end_sec === '' || (source.endSec === undefined && source.end_sec === undefined) || Number.isNaN(endSec) ? '' : endSec,
+				startSec: start == null || start === '' || Number.isNaN(Number(start)) ? '' : Number(start),
+				endSec: end == null || end === '' || Number.isNaN(Number(end)) ? '' : Number(end),
 				provider: String(source.provider || '').trim(),
 				assetId: String(source.assetId || source.asset_id || source.videoId || source.video_id || '').trim(),
 				wordId: String(source.wordId || source.word_id || '').trim(),
@@ -5184,8 +5284,14 @@ export default {
 		},
 		buildServerWordPayload(sourceWord) {
 			const word = this.stripRuntimeVideoFields(this.normalizeWord(sourceWord || this.form))
+			delete word._providedFields
 			word.id = this.normalizePublishIdentityValue(word.id || word.word)
 			word.word = this.normalizePublishIdentityValue(word.word || word.id)
+			// Leading-hyphen entries must not be sent as ordinary English words.
+			// Keep explicit content kinds, including roots already maintained here.
+			if (/^-[a-z]/i.test(word.word) && (!word.kind || word.kind === 'word')) {
+				word.kind = this.getEntryType(word) === 'root' ? 'root' : 'suffix'
+			}
 			const illustrationImage = this.normalizeIllustrationImage(
 				(word && (word.illustrationImage || word.illustration_image)) ||
 					(sourceWord && (sourceWord.illustrationImage || sourceWord.illustration_image)) ||
@@ -5483,6 +5589,15 @@ export default {
 				uni.showToast({ title: this.importResult, icon: 'none' })
 				return
 			}
+			// Check raw values before form normalization can turn an invalid number into a blank.
+			for (const [index, raw] of parsed.words.entries()) {
+				const error = this.importVideoTimeError(raw, index + 1)
+				if (error) {
+					this.importResult = error
+					uni.showToast({ title: error, icon: 'none' })
+					return
+				}
+			}
 			const incoming = parsed.words.map((item) => this.normalizeImportedWord(item))
 			const validation = this.validateImportedWords(incoming)
 			if (!validation.ok) {
@@ -5534,6 +5649,24 @@ export default {
 				.replace(/^\uFEFF/, '')
 				.replace(/,\s*$/, '')
 		},
+		importVideoTimeError(raw, row) {
+			const sources = [['', raw], ['video.', raw.video], ['videoSegment.', raw.videoSegment]]
+			for (const key of ['videoClips', 'video_clips', 'clips']) {
+				if (Array.isArray(raw[key])) raw[key].forEach((clip, i) => sources.push([`${key}[${i}].`, clip]))
+			}
+			for (const [prefix, source] of sources) {
+				if (!source) continue
+				for (const field of ['startSec', 'endSec', 'start_sec', 'end_sec']) {
+					const value = source[field]
+					if (value == null || value === '') continue
+					const seconds = typeof value === 'string' && value.trim() ? Number(value) : value
+					if (!Number.isFinite(seconds) || seconds < 0) {
+						return `第 ${row} 条 ${raw.id || raw.wordId || raw.word || ''} 的 ${prefix}${field} 必须是非负有限数字`
+					}
+				}
+			}
+			return ''
+		},
 		normalizeImportedWord(raw) {
 			raw = raw || {}
 			const rawVideo = raw.video || {}
@@ -5580,8 +5713,8 @@ export default {
 					focus: valueOrBlank(firstNonEmpty(rawVideo.focus, rawVideo.topic, rawVideo.clipFocus, rawVideo.clip_focus, rawVideo.learningPoint, rawVideo.learning_point, raw.focus, raw.topic, raw.clipFocus, raw.clip_focus, raw.learning_point)),
 					targetPart: valueOrBlank(firstNonEmpty(rawVideo.targetPart, rawVideo.target_part, rawVideo.partLabel, rawVideo.part_label, rawVideo.nodeId, rawVideo.node_id, raw.targetPart, raw.target_part, raw.partLabel, raw.part_label)),
 					note: valueOrBlank(firstNonEmpty(rawVideo.note, rawVideo.description, rawVideo.summary, rawVideo.clipNote, rawVideo.clip_note, raw.videoNote, raw.video_note, raw.clip_note)),
-					startSec: valueOrBlank(firstNonEmpty(rawVideo.startSec, raw.startSec)),
-					endSec: valueOrBlank(firstNonEmpty(rawVideo.endSec, raw.endSec)),
+					startSec: valueOrBlank(firstNonEmpty(rawVideo.startSec, rawVideo.start_sec, raw.startSec, raw.start_sec)),
+					endSec: valueOrBlank(firstNonEmpty(rawVideo.endSec, rawVideo.end_sec, raw.endSec, raw.end_sec)),
 					provider: valueOrBlank(firstNonEmpty(rawVideo.provider, raw.provider)),
 					assetId: valueOrBlank(firstNonEmpty(rawVideo.assetId, rawVideo.asset_id, raw.assetId)),
 					storagePath: valueOrBlank(firstNonEmpty(rawVideo.storagePath, rawVideo.storage_path, raw.storagePath)),
@@ -5621,17 +5754,15 @@ export default {
 				parts: (hasOwn(raw, 'parts') && Array.isArray(raw.parts) && raw.parts.length > 0) ||
 					(hasOwn(raw, 'breakdown') && Array.isArray(raw.breakdown) && raw.breakdown.length > 0) ||
 					(hasOwn(raw, 'children') && Array.isArray(raw.children) && raw.children.length > 0),
-				videoClips: (hasOwn(raw, 'videoClips') && Array.isArray(raw.videoClips)) ||
-					(hasOwn(raw, 'video_clips') && Array.isArray(raw.video_clips)) ||
-					(hasOwn(raw, 'clips') && Array.isArray(raw.clips)),
+				videoClips: [raw.videoClips, raw.video_clips, raw.clips].some(clips => Array.isArray(clips) && clips.length > 0),
 				video: {
 					url: hasNonEmpty(video.url, video.videoUrl, video.video_url, raw.videoUrl, raw.video_url),
 					title: hasNonEmpty(video.title, video.segmentTitle, video.segment_title, video.videoTitle, video.video_title, raw.videoTitle, raw.video_title, raw.segment_title),
 					focus: hasNonEmpty(video.focus, video.topic, video.clipFocus, video.clip_focus, video.learningPoint, video.learning_point, raw.focus, raw.topic, raw.clipFocus, raw.clip_focus, raw.learning_point),
 					targetPart: hasNonEmpty(video.targetPart, video.target_part, video.partLabel, video.part_label, video.nodeId, video.node_id, raw.targetPart, raw.target_part, raw.partLabel, raw.part_label),
 					note: hasNonEmpty(video.note, video.description, video.summary, video.clipNote, video.clip_note, raw.videoNote, raw.video_note, raw.clip_note),
-					startSec: hasNonEmpty(video.startSec, raw.startSec),
-					endSec: hasNonEmpty(video.endSec, raw.endSec),
+					startSec: hasNonEmpty(video.startSec, video.start_sec, raw.startSec, raw.start_sec),
+					endSec: hasNonEmpty(video.endSec, video.end_sec, raw.endSec, raw.end_sec),
 					provider: hasNonEmpty(video.provider, raw.provider),
 					assetId: hasNonEmpty(video.assetId, video.asset_id, raw.assetId),
 					storagePath: hasNonEmpty(video.storagePath, video.storage_path, raw.storagePath),
@@ -5657,8 +5788,8 @@ export default {
 				if (!item.id || !item.word) {
 					return { ok: false, message: `第 ${index + 1} 条缺少 id 或 word` }
 				}
-				if (!this.startsWithEnglish(item.id) || !this.startsWithEnglish(item.word)) {
-					return { ok: false, message: `第 ${index + 1} 条必须以英文字母开头` }
+				if (!this.hasValidEntryStart(item.id) || !this.hasValidEntryStart(item.word)) {
+					return { ok: false, message: `第 ${index + 1} 条的词条和 ID 应以英文字母或“-字母”开头` }
 				}
 				if (seen[item.id]) {
 					return { ok: false, message: `导入内容里有重复 ID：${item.id}` }
@@ -5671,6 +5802,14 @@ export default {
 		},
 		validateVideoTime(item, rowNumber) {
 			const video = item.video || {}
+			const hasClips = Array.isArray(item.videoClips) && item.videoClips.length > 0
+			const hasVideoSource = ['url', 'videoUrl', 'localPreviewUrl', 'assetId', 'storagePath', 'fileName']
+				.some((field) => String(video[field] || '').trim())
+			const hasOnlyEmptyTimes = [video.startSec, video.endSec]
+				.every((value) => value === undefined || value === null || value === '' || Number(value) === 0)
+			// The unassociated video form can contain default zero times after a
+			// server refresh. It is not a clip until a media source is provided.
+			if (!hasClips && !hasVideoSource && hasOnlyEmptyTimes) return { ok: true }
 			const clips = Array.isArray(item.videoClips) && item.videoClips.length ? item.videoClips : [video]
 			for (let index = 0; index < clips.length; index += 1) {
 				const clip = clips[index] || {}
@@ -5700,11 +5839,38 @@ export default {
 			this.pendingWords = this.pendingWords.map((item) => {
 				if (incomingById[item.id]) {
 					usedIds[item.id] = true
-					return this.normalizePendingWord(this.mergeImportedWord(item, incomingById[item.id]))
+					const update = incomingById[item.id]
+					const merged = this.mergeImportedWord(item, update)
+					// A second import into the pending list is still a partial update.
+					// Keep explicit fields until the merge with the published record.
+					const fields = clone(item._providedFields || {})
+					for (const [key, provided] of Object.entries(update._providedFields || {})) {
+						if (key === 'video') {
+							fields.video = fields.video || {}
+							for (const field of Object.keys(provided)) {
+								if (provided[field]) fields.video[field] = true
+							}
+						} else if (provided) fields[key] = true
+					}
+					merged._providedFields = fields
+					return this.normalizePendingWord(merged)
 				}
 				return this.normalizePendingWord(item)
 			})
-			const newPending = incoming.filter((item) => !usedIds[item.id]).map((item) => this.normalizePendingWord(item))
+			const existingById = new Map(this.words.map((item) => [item.id, item]))
+			const newPending = incoming.filter((item) => !usedIds[item.id]).map((item) => {
+				const pending = incomingById[item.id]
+				const existing = existingById.get(item.id)
+				if (existing) {
+					// Show existing clips and other editable values without marking them
+					// as supplied by the JSON or copying hidden fields into the queue.
+					const merged = this.mergeImportedWord(existing, pending)
+					for (const field of [...PENDING_EDIT_FIELDS, 'video', 'audioUrl']) {
+						pending[field] = merged[field]
+					}
+				}
+				return pending
+			})
 			this.pendingWords = newPending.concat(this.pendingWords)
 			if (this.pendingWords[0]) {
 				this.activeBucket = 'pending'
@@ -5739,9 +5905,6 @@ export default {
 					this.persistPendingWords()
 					this.activeBucket = 'draft'
 					this.selectedSource = 'uploaded'
-					this.selectedId = draft.id
-					this.form = clone(draft)
-					this.syncVideoUploadStateFromForm()
 					this.expandedLetters = this.defaultExpandedLetters(this.words)
 					this.ensureLetterExpanded(this.getFirstLetter(draft) || '#')
 					this.saveState = '已加入草稿列表'
@@ -5782,11 +5945,6 @@ export default {
 					this.persistPendingWords()
 					this.activeBucket = 'draft'
 					this.selectedSource = 'uploaded'
-					if (drafts[0]) {
-						this.selectedId = drafts[0].id
-						this.form = clone(drafts[0])
-						this.syncVideoUploadStateFromForm()
-					}
 					this.expandedLetters = this.defaultExpandedLetters(this.words)
 					this.saveState = '未上传词条已批量加入草稿'
 					this.importResult = `已批量加入草稿：新增 ${newCount} 条，覆盖 ${updateCount} 条。最后请点击顶部“发布全部草稿”。`
@@ -5858,12 +6016,16 @@ export default {
 			const next = clone(existing)
 			const provided = incoming._providedFields || {}
 			const hasProvidedMeta = !!incoming._providedFields
-			;['word', 'entryType', 'phonetic', 'meaning', 'explanation'].forEach((field) => {
-				if ((!hasProvidedMeta || provided[field]) && incoming[field] !== '' && incoming[field] !== undefined) {
+			// A manual edit may intentionally clear a value. Keep the non-empty
+			// checks for partial JSON imports and older rows without metadata.
+			const shouldApply = (field, hasValue) => provided[field] === 'edited' ||
+				((!hasProvidedMeta || provided[field]) && hasValue)
+			PENDING_TEXT_FIELDS.forEach((field) => {
+				if (shouldApply(field, incoming[field] !== '' && incoming[field] !== undefined)) {
 					next[field] = incoming[field]
 				}
 			})
-			if ((!hasProvidedMeta || provided.parts) && Array.isArray(incoming.parts) && incoming.parts.length) {
+			if (Array.isArray(incoming.parts) && shouldApply('parts', incoming.parts.length)) {
 				next.parts = incoming.parts
 			}
 			if ((!hasProvidedMeta || provided.illustrationImage) && incoming.illustrationImage) {
@@ -5873,9 +6035,13 @@ export default {
 			const incomingAudioUrl = incoming.audioUrl || incomingAudio.url || incomingAudio.audioUrl || ''
 			const hasAudioValue = (value) => value !== undefined && value !== null && String(value).trim() !== ''
 			const hasIncomingAudio = ['url', 'audioUrl', 'assetId', 'storagePath', 'fileName', 'mimeType', 'uploadStatus', 'uploadedAt', 'size', 'durationSec', 'localPreviewUrl'].some((field) => hasAudioValue(incomingAudio[field]))
-			if ((!hasProvidedMeta || provided.pronunciationAudio) && (hasIncomingAudio || incomingAudioUrl)) {
+			if (shouldApply('pronunciationAudio', hasIncomingAudio || incomingAudioUrl)) {
 				next.pronunciationAudio = incomingAudio
 				next.audioUrl = incomingAudioUrl
+			}
+			if (provided.resetVideo) {
+				this.clearLegacyVideoFields(next)
+				next.video = this.emptyVideoObject()
 			}
 			if ((!hasProvidedMeta || provided.videoClips) && Array.isArray(incoming.videoClips)) {
 				next.videoClips = incoming.videoClips
@@ -8061,6 +8227,7 @@ button::after {
 }
 
 .video-upload-copy {
+	flex: 1;
 	min-width: 0;
 }
 
@@ -8073,6 +8240,16 @@ button::after {
 	color: #12344d;
 	font-size: 14px;
 	font-weight: 800;
+	word-break: break-all;
+}
+
+.video-source-url {
+	display: block;
+	margin-top: 6px;
+	color: #12344d;
+	font-size: 12px;
+	line-height: 1.6;
+	word-break: break-all;
 }
 
 .video-upload-note {

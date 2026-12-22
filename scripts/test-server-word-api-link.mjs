@@ -289,6 +289,32 @@ async function testMiniappPublishedGuards() {
   }
 }
 
+async function testLeadingHyphenSuffixApi() {
+  const { server, store, baseUrl } = await startTestServer({ nodeEnv: 'development' })
+  try {
+    const { saveAdminWordToServer } = await import('../admin-portal/pictographic-admin/common/api-client.js')
+    for (const id of ['-ia', '-tion', '-ly']) {
+      const saved = await saveAdminWordToServer({
+        id, word: id, kind: 'suffix', status: 'published', meaning: 'suffix API test'
+      }, { apiBaseUrl: baseUrl, adminApiToken: DEFAULT_DEV_ADMIN_API_TOKEN })
+      assert(saved.ok && saved.word.id === id, 'admin client and server must preserve the leading-hyphen ID')
+      const search = await readJson(await fetch(`${baseUrl}/api/words?q=${encodeURIComponent(id)}`))
+      assert(search.status === 200 && search.body.words.some(word => word.id === id), 'suffix must be searchable by its original spelling')
+      const detail = await readJson(await fetch(`${baseUrl}/api/words/${encodeURIComponent(id)}`))
+      assert(detail.status === 200 && detail.body.word.id === id, 'suffix detail route must preserve the ID')
+    }
+    const updated = await store.saveWord({
+      id: '-ia', word: '-ia', kind: 'root', status: 'published', meaning: 'updated root content'
+    })
+    assert(updated.ok && updated.word.kind === 'root', 'an existing root with a leading hyphen must remain publishable')
+    const rows = await store.listWords({ publishedOnly: false })
+    assert(rows.length === 3 && rows.filter(word => word.id === '-ia').length === 1,
+      'updating a suffix must replace its exact record without inserting a duplicate')
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+}
+
 async function main() {
   await testAdminWordClientPreservesIllustrationPayload()
 
@@ -829,6 +855,7 @@ async function main() {
   } finally {
     await new Promise(resolve => searchServer.server.close(resolve))
   }
+  await testLeadingHyphenSuffixApi()
   await testMiniappPublishedGuards()
   console.log('Server word API link test passed')
 }

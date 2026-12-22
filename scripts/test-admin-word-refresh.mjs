@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { createWordStore } from '../server/word-store.mjs'
+import { toFeaturedDetailWord, toFeaturedTextWord } from '../server/word-access-policy.mjs'
 
-import { normalizeWordRecord } from '../miniapp-uni/word-app1/common/content-schema.js'
+import { normalizeWordRecord, validateWordRecord } from '../miniapp-uni/word-app1/common/content-schema.js'
 
 const ADMIN_PAGE_PATH = new URL('../admin-portal/pictographic-admin/pages/index/index.vue', import.meta.url)
 
@@ -80,16 +84,17 @@ function createHarness(options = {}) {
       return { ok: true, words: JSON.parse(JSON.stringify(options.serverWords || [])) }
     },
     listAdminUserEntitlementTransactions: async () => ({ transactions: [] }),
-    getPublicWordFromServer: async () => null,
+    getPublicWordFromServer: async (id) => options.publicWordForId ? options.publicWordForId(id) : null,
     saveAdminApiToken: (value) => value,
     saveAdminHomepageFeatured: async () => ({}),
     saveAdminWordToServer: async (word) => {
       saveCalls.push(JSON.parse(JSON.stringify(word)))
+      if (options.store) return options.store.saveWord(plain(word))
       if (options.saveError) throw options.saveError
-      return { ok: true, word: JSON.parse(JSON.stringify(word)) }
+      return { ok: true, word: plain(options.saveResultWord || word) }
     },
     searchAdminEntitlementUsers: async () => ({ users: [] }),
-    searchPublicWordsFromServer: async () => [],
+    searchPublicWordsFromServer: async () => plain(options.publicWords || []),
     replaceBookBenefitCode: async () => ({})
   }
   const component = loadVueComponent(globals)
@@ -479,6 +484,720 @@ async function testFullFieldRoundTrip() {
   assert.equal(republishedAfterEdit.videoClips[0].endSec, 14)
 }
 
+async function testFailedRenameDoesNotCreateDuplicateOnDraftSave() {
+  const harness = createHarness({
+    storage: { 'pictographic-admin:words-draft': [publishedWord('original')] },
+    saveError: new Error('network failure')
+  })
+  harness.page.form.id = 'renamed'
+  await harness.page.publishCurrent()
+  assert.equal(harness.page.selectedId, 'original', 'failed publish must restore the selected source ID')
+  harness.page.saveCurrentAsDraft()
+  assert.equal(harness.page.words.length, 1, 'retrying a draft save must replace the original record')
+  assert.equal(harness.page.words[0].id, 'renamed')
+  assert.equal(harness.storage['pictographic-admin:words-draft'].length, 1)
+}
+
+async function testDuplicateIdsCannotDriveAmbiguousActions() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    publishedWord('A', { status: 'draft', phonetic: '/ə/' }),
+    publishedWord('A', { status: 'draft', phonetic: '/eɪ/' }),
+    publishedWord('acr-')
+  ] } })
+  harness.page.activeBucket = 'draft'
+  harness.page.selectedId = 'A'
+  harness.page.form = plain(harness.page.words[0])
+  const before = contentSnapshot(harness)
+  harness.page.toggleWordSelection(harness.page.words[0])
+  assert.equal(harness.page.currentBatchSelectedIds.length, 0)
+  assert.equal(harness.page.isWordSelected(harness.page.words[1]), false)
+  harness.page.draftSelectedIds = ['A']
+  assert.equal(harness.page.isWordSelected(harness.page.words[0]), false)
+  assert.equal(harness.page.getSelectedWordsForActiveBucket().length, 0)
+  assert.equal(harness.page.visibleSelectableWords.length, 0)
+  harness.page.selectEntry('A')
+  assert.deepEqual(contentSnapshot(harness), before, 'ambiguous selection must preserve every version')
+  assert.equal(harness.page.validateStatusActionTarget(), false)
+  assert.equal(harness.saveCalls.length, 0)
+}
+
+function testCurrentDraftSaveIsAtomicAndScoped() {
+  const words = [publishedWord('acr-'), publishedWord('other'), publishedWord('other')]
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': words } })
+  harness.page.form.meaning = 'new meaning'
+  harness.page.saveCurrentAsDraft()
+  assert.equal(harness.storage['pictographic-admin:words-draft'][0].meaning, 'new meaning')
+  assert.equal(harness.page.words.length, 3)
+  const failed = createHarness({
+    storage: { 'pictographic-admin:words-draft': [publishedWord('original')] },
+    failStorageWrite: () => true
+  })
+  failed.page.form.id = 'renamed'
+  const before = contentSnapshot(failed)
+  assert.doesNotThrow(() => failed.page.saveCurrentAsDraft())
+  assert.deepEqual(contentSnapshot(failed), before, 'failed storage must restore list, form and selection')
+  assert.doesNotMatch(failed.toasts.at(-1)?.title || '', /已保存/)
+
+  const stale = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('original')] } })
+  stale.page.selectedId = 'missing'
+  stale.page.form.id = 'new-id'
+  const staleBefore = contentSnapshot(stale)
+  stale.page.saveCurrentAsDraft()
+  assert.deepEqual(contentSnapshot(stale), staleBefore, 'stale selection must not insert a new record')
+  assert.equal(stale.page.persistFormToList(), false)
+  assert.equal(stale.page.words.length, 1)
+}
+
+async function testSinglePublishValidationScope() {
+  const acr = publishedWord('acr-', { entryType: 'root' })
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    acr, publishedWord('other'), publishedWord('other')
+  ] } })
+  harness.page.form.meaning = 'updated acr meaning'
+  await harness.page.publishCurrent()
+  assert.equal(harness.saveCalls.length, 1, 'unrelated duplicate IDs must not block a single update')
+  assert.equal(harness.saveCalls[0].id, 'acr-')
+  assert.equal(harness.saveCalls[0].meaning, 'updated acr meaning')
+  assert.equal(harness.page.words.length, 3, 'single update must not insert a new local record')
+  assert.equal(harness.page.validateAllWords(), false, 'whole-list operations must still reject actual duplicates')
+  assert.match(harness.toasts.at(-1).title, /other/)
+
+  const conflict = createHarness({ storage: { 'pictographic-admin:words-draft': [acr, publishedWord('occupied')] } })
+  conflict.page.form.id = 'occupied'
+  await conflict.page.publishCurrent()
+  assert.equal(conflict.saveCalls.length, 0, 'renaming onto another entry must still be rejected')
+
+  const sameId = createHarness({ storage: { 'pictographic-admin:words-draft': [acr, acr] } })
+  await sameId.page.publishCurrent()
+  assert.equal(sameId.saveCalls.length, 0, 'another record with the current ID is a real conflict')
+}
+
+async function testBatchPublishValidatesOnlyItsDrafts() {
+  const brokenAthens = publishedWord('Athens', { videoClips: [{
+    url: 'https://cdn.baxiaota.com/athens.mp4', startSec: 30, endSec: 20
+  }] })
+  const draft = publishedWord('archer', { status: 'draft' })
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [draft, brokenAthens] } })
+  harness.page.applySelectedEntry(harness.page.words[0], 'uploaded')
+  const publishedBefore = plain(harness.page.words[1])
+  await harness.page.publishAllDrafts()
+  assert.equal(harness.saveCalls.length, 1, 'published Athens must not block unrelated draft publication')
+  assert.equal(harness.saveCalls[0].id, 'archer')
+  assert.deepEqual(plain(harness.page.words[1]), publishedBefore, 'published record must remain unchanged')
+
+  const invalid = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    draft, { ...brokenAthens, status: 'draft' }
+  ] } })
+  await invalid.page.publishAllDrafts()
+  assert.equal(invalid.saveCalls.length, 0, 'invalid draft video must still block the batch')
+  assert.match(invalid.toasts.at(-1).title, /Athens.*结束秒必须大于开始秒/)
+
+  const duplicate = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    draft, publishedWord('collision', { status: 'draft' }), publishedWord('collision')
+  ] } })
+  duplicate.page.applySelectedEntry(duplicate.page.words[0], 'uploaded')
+  await duplicate.page.publishAllDrafts()
+  assert.equal(duplicate.saveCalls.length, 0, 'draft colliding with a published ID must not be sent')
+}
+
+async function testEmptyVideoPlaceholderIsNotAClip() {
+  const placeholder = publishedWord('Athens', {
+    status: 'draft', videoClips: [],
+    video: { url: '', title: 'Athens讲解', targetPart: 'Athens', startSec: 0, endSec: 0 }
+  })
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [placeholder] } })
+  assert.equal(harness.page.validateVideoTime(harness.page.form, 'Athens').ok, true,
+    'empty zero-time video placeholder with no associated clips is not a video')
+  await harness.page.publishAllDrafts()
+  assert.equal(harness.saveCalls.length, 1, 'a word with no video must be publishable')
+  assert.equal(harness.saveCalls[0].videoClips.length, 0)
+  assert.equal(harness.page.validateVideoTime({ video: { url: 'https://cdn.baxiaota.com/v.mp4', startSec: 0, endSec: 0 } }, 1).ok, false)
+  assert.equal(harness.page.validateVideoTime({ videoClips: [{ url: '', startSec: 0, endSec: 0 }] }, 1).ok, false,
+    'an explicit invalid segment must retain its validation')
+  assert.equal(harness.page.validateVideoTime({ video: { url: '', startSec: 20, endSec: 0 } }, 1).ok, false)
+  assert.equal(harness.page.validateVideoTime({ video: { url: '', fileName: 'pending.mp4', startSec: 0, endSec: 0 } }, 1).ok, false)
+}
+
+function testPrototypeNamesAreValidWordIds() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    publishedWord('constructor'), publishedWord('toString')
+  ] } })
+  assert.equal(harness.page.validateAllWords(), true, 'object prototype names are valid unique word IDs')
+}
+
+async function testCaseDistinctPublishKeepsBothEntries() {
+  for (const ids of [['August', 'august'], ['august', 'August']]) {
+    const words = ids.map((id) => publishedWord(id, {
+      status: 'draft', meaning: id === 'August' ? 'n.八月。' : 'adj.至高无上的；威严的。'
+    }))
+    const harness = createHarness({ storage: { 'pictographic-admin:words-draft': words } })
+    harness.page.applySelectedEntry(harness.page.words[1], 'uploaded')
+    await harness.page.publishAllDrafts()
+    assert.deepEqual(harness.saveCalls.map(word => word.id), ids)
+    assert.deepEqual(plain(harness.page.words.map(word => word.id)), ids,
+      'publishing August and august must never rename the other row')
+    assert(harness.page.words.every(word => word.status === 'published'), 'both drafts must become published')
+    assert.equal(harness.page.selectedId, ids[1], 'batch selection must stay on the exact original ID')
+    assert.equal(harness.page.form.meaning, words[1].meaning)
+    assert.equal(harness.page.hasDuplicateLocalId('august'), false)
+    assert.equal(harness.page.hasDuplicateLocalId('August'), false)
+    assert.deepEqual(harness.storage['pictographic-admin:words-draft'].map(word => word.id), ids)
+  }
+}
+
+async function testSingleCaseDistinctPublishAndSelection() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    publishedWord('August', { meaning: 'n.八月。' }),
+    publishedWord('august', { status: 'draft', meaning: 'adj.威严的。' })
+  ] } })
+  const monthBefore = plain(harness.page.words[0])
+  harness.page.applySelectedEntry(harness.page.words[1], 'uploaded')
+  harness.page.syncSelectedWordFromLocalList()
+  assert.equal(harness.page.selectedId, 'august', 'selection sync must distinguish case')
+  harness.page.form.explanation = 'edited adjective'
+  await harness.page.publishCurrent()
+  assert.equal(harness.saveCalls.length, 1)
+  assert.equal(harness.saveCalls[0].id, 'august')
+  assert.deepEqual(plain(harness.page.words[0]), monthBefore, 'publishing the adjective must preserve the month')
+  assert.equal(harness.page.words[1].status, 'published')
+  assert.equal(harness.page.words[1].explanation, 'edited adjective')
+}
+
+async function testFailedPublishRejectsDifferentServerId() {
+  const local = publishedWord('august', { status: 'draft', meaning: 'adj.威严的。' })
+  const month = publishedWord('August', { meaning: 'n.八月。' })
+  for (const publicWord of [month, publishedWord('another-id', { word: 'august' })]) {
+    const harness = createHarness({
+      storage: { 'pictographic-admin:words-draft': [local] },
+      saveError: new Error('network failure'),
+      publicWordForId: () => publicWord,
+      publicWords: [publicWord]
+    })
+    const before = contentSnapshot(harness)
+    await harness.page.publishCurrent()
+    assert.deepEqual(contentSnapshot(harness), before,
+      'a differently cased ID or a matching display name must not turn a failed publish into success')
+    assert.equal(harness.modals.at(-1).title, '发布失败')
+  }
+  const exact = createHarness({
+    storage: { 'pictographic-admin:words-draft': [local] },
+    saveError: new Error('response lost after save'),
+    publicWordForId: () => month,
+    publicWords: [month, publishedWord('august')]
+  })
+  await exact.page.publishCurrent()
+  assert.equal(exact.page.words[0].id, 'august')
+  assert.equal(exact.page.words[0].status, 'published', 'exact-ID search verification must still work')
+}
+
+async function testWriteIdentityCannotFallBackToNamesOrAliases() {
+  const month = publishedWord('August', { meaning: 'n.八月。' })
+  const adjective = publishedWord('august', { status: 'draft', meaning: 'adj.威严的。' })
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [month, adjective] } })
+  const before = contentSnapshot(harness)
+  assert.equal(harness.page.findLocalWordIndexByIdentity({ id: 'august' }), 1)
+  assert.equal(harness.page.findLocalWordIndexByIdentity({ id: 'AUGUST', word: 'August' }, month), -1)
+  assert.throws(() => harness.page.markLocalWordPublished(adjective, month), /ID.*不一致/)
+  assert.deepEqual(contentSnapshot(harness), before, 'a wrong server ID must not mutate any row')
+
+  const mismatchedResponse = createHarness({
+    storage: { 'pictographic-admin:words-draft': [adjective] }, saveResultWord: month
+  })
+  const responseBefore = contentSnapshot(mismatchedResponse)
+  await mismatchedResponse.page.publishCurrent()
+  assert.deepEqual(contentSnapshot(mismatchedResponse), responseBefore,
+    'a successful response for another ID must not mark this draft published')
+  assert.equal(mismatchedResponse.modals.at(-1).title, '发布失败')
+
+  const duplicate = createHarness({ storage: { 'pictographic-admin:words-draft': [adjective, adjective] } })
+  const duplicateBefore = contentSnapshot(duplicate)
+  assert.throws(() => duplicate.page.markLocalWordPublished(adjective, adjective), /重复 ID/)
+  assert.deepEqual(contentSnapshot(duplicate), duplicateBefore, 'existing duplicates must all be preserved')
+}
+
+function asiaVideoWord() {
+  return publishedWord('Asia', { videoClips: [{
+    clipId: 'asia-main', url: 'https://cdn.baxiaota.com/old.mp4',
+    videoUrl: 'https://cdn.baxiaota.com/old.mp4', fileName: 'old_stock.mp4',
+    title: 'Asia讲解', targetPart: 'Asia', startSec: 176, endSec: 195,
+    assetId: 'old-asset', provider: 'old-provider', storagePath: 'old/path.mp4',
+    mimeType: 'video/mp4', size: 1234, uploadStatus: 'uploaded',
+    uploadedAt: '2026-12-01T00:00:00Z', localPreviewUrl: 'blob:old-video'
+  }, {
+    clipId: 'asia-second', url: 'https://cdn.baxiaota.com/second.mp4',
+    title: 'second', startSec: 2, endSec: 10, fileName: 'second.mp4'
+  }] })
+}
+
+async function testManualVideoUrlUpdatesSourceAndSavedClip() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [asiaVideoWord()] } })
+  const page = harness.page
+  assert.equal(page.getPlayableClipUrl(page.form.video), 'https://cdn.baxiaota.com/old.mp4',
+    'a saved HTTPS source must not preview a different cached local file')
+  assert.equal(page.currentVideoRemoteUrl, 'https://cdn.baxiaota.com/old.mp4')
+  assert.match(page.videoUploadStatusText, /无需上传/,
+    'existing HTTPS sources must not be labelled as waiting for upload')
+  assert.equal(page.videoPreviewSource, 'https://cdn.baxiaota.com/old.mp4',
+    'the actual URL must win over a stale local preview')
+  assert.equal(page.getClipSourceText(page.form.videoClips[0]), '播放地址：https://cdn.baxiaota.com/old.mp4',
+    'the clip list must display the playback URL even if an old filename is present')
+  page.loadVideoClipForEditing(0)
+  page.videoUpload.previewUrl = 'blob:old-video'
+  page.videoUpload.fileName = 'old_stock.mp4'
+  page.videoUploadJob = { formRef: page.form }
+  const clipsBefore = plain(page.form.videoClips)
+  page.handleVideoUrlInput({ detail: { value: 'https://cdn.baxiaota.com/correct.mp4' } })
+  assert.equal(page.form.video.url, 'https://cdn.baxiaota.com/correct.mp4')
+  assert.equal(page.form.video.videoUrl, page.form.video.url)
+  assert.equal(page.videoPreviewSource, page.form.video.url)
+  for (const field of ['fileName', 'assetId', 'provider', 'storagePath', 'localPreviewUrl', 'mimeType', 'size', 'uploadStatus', 'uploadedAt']) {
+    assert.equal(page.form.video[field], '', `${field} from the old video must not follow the replacement URL`)
+  }
+  assert.equal(page.videoUploadJob, null, 'a pending upload simulation must not overwrite a manually supplied URL')
+  assert.deepEqual(plain(page.form.videoClips), clipsBefore, 'typing must leave saved clips intact until saved')
+  assert.equal(page.commitCurrentVideoClip(), true)
+  assert.equal(page.form.videoClips.length, 2, 'editing must replace the existing clip')
+  assert.equal(page.form.videoClips[0].clipId, 'asia-main')
+  assert.equal(page.form.videoClips[0].url, 'https://cdn.baxiaota.com/correct.mp4')
+  assert.equal(page.form.videoClips[0].localPreviewUrl, '', 'saving must not reattach the old preview')
+  assert.equal(page.form.videoClips[0].startSec, 176)
+  assert.equal(page.form.videoClips[0].endSec, 195)
+  assert.equal(page.form.videoClips[0].title, 'Asia讲解')
+  assert.deepEqual(plain(page.form.videoClips[1]), clipsBefore[1])
+  await page.publishCurrent()
+  const payload = harness.saveCalls.at(-1)
+  assert.equal(payload.videoClips[0].videoUrl, 'https://cdn.baxiaota.com/correct.mp4')
+  assert.equal(payload.videoClips[0].fileName, '')
+  assert.equal(payload.videoClips[0].assetId, '')
+  assert.equal(payload.videoClips[0].startSec, 176)
+  assert.equal(payload.videoClips[0].endSec, 195)
+  assert.equal(payload.videoClips[1].videoUrl, clipsBefore[1].url)
+}
+
+async function testManualVideoUrlCancelAndDirectPublish() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [asiaVideoWord()] } })
+  const page = harness.page
+  page.loadVideoClipForEditing(0)
+  const before = plain(page.form.videoClips)
+  page.handleVideoUrlInput({ detail: { value: 'https://cdn.baxiaota.com/cancelled.mp4' } })
+  page.cancelVideoClipEditing()
+  assert.deepEqual(plain(page.form.videoClips), before)
+  assert.equal(page.form.video.url, before[0].url)
+  assert.equal(page.videoPreviewSource, before[0].url)
+  page.loadVideoClipForEditing(1)
+  page.handleVideoUrlInput({ detail: { value: 'https://cdn.baxiaota.com/new-second.mp4' } })
+  await page.publishCurrent()
+  assert.equal(harness.saveCalls.at(-1).videoClips[1].videoUrl, 'https://cdn.baxiaota.com/new-second.mp4')
+  assert.equal(harness.saveCalls.at(-1).videoClips[0].videoUrl, before[0].url)
+  assert.equal(page.getPlayableClipUrl({ url: 'mock-cloud://local', localPreviewUrl: 'blob:valid-local' }), 'blob:valid-local',
+    'local file previews must keep working')
+  assert.equal(page.getPlayableClipUrl({ url: 'https://cdn.baxiaota.com/current.mp4', localPreviewUrl: 'blob:stale' }),
+    'https://cdn.baxiaota.com/current.mp4')
+
+  const direct = createHarness({ storage: { 'pictographic-admin:words-draft': [asiaVideoWord()] } })
+  const unchanged = plain(direct.page.form.video)
+  direct.page.handleVideoUrlInput({ detail: { value: unchanged.url } })
+  assert.deepEqual(plain(direct.page.form.video), unchanged, 're-entering the same URL must preserve its metadata')
+  direct.page.handleVideoUrlInput({ detail: { value: 'https://cdn.baxiaota.com/direct-primary.mp4' } })
+  await direct.page.publishCurrent()
+  assert.equal(direct.saveCalls.at(-1).videoClips[0].videoUrl, 'https://cdn.baxiaota.com/direct-primary.mp4',
+    'publishing primary edits without the explicit clip button must still save the new URL')
+  direct.page.handleVideoUrlInput({ detail: { value: '' } })
+  assert.equal(direct.page.videoPreviewSource, '', 'clearing the URL must not fall back to an old video')
+}
+
+async function testLeadingHyphenEntriesSaveAndPublish() {
+  for (const id of ['-ia', '-tion', '-ly', '-able', 'aug-', 'study']) {
+    const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [
+      publishedWord(id, { status: 'draft' })
+    ] } })
+    assert.equal(harness.page.validateCurrent(), true, `${id} must pass current-entry validation`)
+    harness.page.saveCurrentAsDraft()
+    assert.equal(harness.storage['pictographic-admin:words-draft'][0].id, id)
+    assert.equal(harness.page.validateAllWords(), true, `${id} must pass whole-list validation`)
+    await harness.page.publishCurrent()
+    assert.equal(harness.saveCalls.length, 1, `${id} must reach the server save`)
+    assert.equal(harness.saveCalls[0].id, id, 'publishing must preserve the full original ID')
+    assert.equal(harness.saveCalls[0].word, id)
+    const validated = validateWordRecord(harness.saveCalls[0])
+    assert.equal(validated.ok, true, `${id} payload must satisfy the real server schema: ${validated.errors}`)
+    if (id.startsWith('-')) assert.equal(validated.value.kind, 'suffix')
+  }
+  const root = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    publishedWord('-ia', { entryType: 'root', kind: 'root', status: 'draft' })
+  ] } })
+  await root.page.publishCurrent()
+  assert.equal(root.saveCalls[0].kind, 'root', 'an explicit root classification must remain intact')
+  assert.equal(validateWordRecord(root.saveCalls[0]).ok, true)
+}
+
+async function testLeadingHyphenImportAndLetterGroups() {
+  const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('study')] } })
+  const imported = ['-ia', '-tion', '-ly'].map(id => harness.page.normalizeImportedWord({ id, word: id, meaning: '后缀含义' }))
+  assert.equal(harness.page.validateImportedWords(imported).ok, true)
+  harness.page.stageImportedWords(imported, 3, 0)
+  assert.equal(harness.page.pendingWords.length, 3)
+  harness.page.commitPendingWordsToDrafts()
+  assert.equal(harness.page.pendingWords.length, 0)
+  assert.equal(harness.page.words.filter(word => word.status === 'draft').length, 3)
+  assert.equal(harness.page.getFirstLetter({ id: '-ia', word: '-ia' }), 'I')
+  harness.page.keyword = '-ia'
+  const group = harness.page.letterGroups.find(group => group.letter === 'I')
+  assert(group.words.some(word => word.id === '-ia'), 'a suffix must remain visible in its letter group after search')
+  harness.page.keyword = ''
+  await harness.page.publishAllDrafts()
+  assert.equal(harness.saveCalls.length, 3)
+  for (const word of harness.saveCalls) assert.equal(validateWordRecord(word).ok, true)
+  assert.deepEqual(harness.saveCalls.map(word => word.id).sort(), ['-ia', '-ly', '-tion'])
+}
+
+async function testLeadingHyphenValidationStillRejectsInvalidEntries() {
+  for (const invalid of ['-', '--ia', '-123', '123', '_ia']) {
+    for (const field of ['id', 'word']) {
+      const word = publishedWord('-ia', { status: 'draft', [field]: invalid })
+      const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [word] } })
+      assert.equal(harness.page.validateCurrent(), false, `${field}=${invalid} must remain invalid`)
+      assert.equal(harness.page.validateAllWords(), false)
+      assert.equal(harness.page.validateImportedWords([word]).ok, false)
+      await harness.page.publishCurrent()
+      assert.equal(harness.saveCalls.length, 0)
+    }
+  }
+  const duplicate = createHarness({ storage: { 'pictographic-admin:words-draft': [
+    publishedWord('-ia', { status: 'draft' }), publishedWord('-ia')
+  ] } })
+  await duplicate.page.publishAllDrafts()
+  assert.equal(duplicate.saveCalls.length, 0, 'duplicate suffix IDs must still be blocked')
+}
+
+async function testVideoPublishCycle() {
+  const dataPath = new URL(`../server/local-data/test-video-cycle-${process.pid}-${Date.now()}.json`, import.meta.url)
+  const store = createWordStore({ dataPath })
+  const first = 'https://fixture.invalid/first.mp4'
+  const second = 'https://fixture.invalid/second.mp4'
+  const word = publishedWord('arterial', {
+    video: { title: 'arterial讲解', targetPart: 'arterial', startSec: 0, endSec: 0 }, videoClips: [],
+    bookPage: 63, audioUrl: 'https://fixture.invalid/audio.mp3',
+    illustrationImage: { url: 'https://fixture.invalid/image.png' }
+  })
+  const app = process.env.WORD_APP_DIR
+    ? pathToFileURL(path.resolve(process.env.WORD_APP_DIR) + path.sep)
+    : new URL('../miniapp-uni/word-app1/', import.meta.url)
+  const repository = await import(new URL('common/word-repository.js', app))
+  const clientSchema = await import(new URL('common/content-schema.js', app))
+  const detail = fs.readFileSync(new URL('pages/word-detail/index.vue', app), 'utf8')
+    .split('<script>')[1].split('</script>')[0]
+    .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\r?\n/gm, '').replace('export default', 'return')
+  const component = new Function('deps', `with(deps){${detail}}`)({ ...repository, BottomNav: {} })
+  const view = component.data()
+  for (const [key, method] of Object.entries(component.methods)) view[key] = method.bind(view)
+  for (const [key, getter] of Object.entries(component.computed)) Object.defineProperty(view, key, { get: getter.bind(view) })
+  const { page, saveCalls } = createHarness({ store, serverWords: [word] })
+  await page.refreshPublishedWordsFromServer()
+  page.applySelectedEntry(page.words.find(w => w.id === word.id), 'uploaded')
+  const publish = async expected => {
+    const count = saveCalls.length
+    await page.publishCurrent()
+    assert.equal(saveCalls.length, count + 1, page.saveState)
+    const { word: saved } = await store.findWordDetailContext(word.id)
+    assert.equal(saved.bookPage, word.bookPage)
+    assert.equal(saved.audioUrl, word.audioUrl)
+    assert.equal(saved.illustrationImage.url, word.illustrationImage.url)
+    assert.equal(saved.explanation, word.explanation)
+    view.word = clientSchema.normalizeWordRecord(toFeaturedDetailWord(saved, { includeMedia: true }))
+    assert.deepEqual(view.videoClips.map(clip => clip.videoUrl), expected)
+    assert.equal(view.hasVideoData, expected.length > 0)
+    assert.equal(toFeaturedTextWord(saved).videoClips.length, expected.length)
+    page.applySelectedEntry(page.normalizeServerWord(saved), 'uploaded')
+  }
+  const add = url => {
+    page.handleVideoUrlInput({ detail: { value: url } })
+    Object.assign(page.form.video, { startSec: 1, endSec: 7, title: '讲解' })
+    assert.equal(page.commitCurrentVideoClip(), true)
+  }
+  try {
+    await publish([])
+    add(first)
+    await publish([first])
+    add(second)
+    await publish([first, second])
+    const merged = page.mergeImportedWord(page.form, page.normalizeImportedWord({ id: word.id, meaning: '文字更新' }))
+    assert.deepEqual(plain(merged.videoClips).map(clip => clip.url), [first, second])
+    page.removeVideoClip(0)
+    await publish([second])
+    assert.equal(page.form.videoSegment.videoUrl, second)
+    page.removeVideoClip(0)
+    await publish([])
+    add(first)
+    await publish([first])
+    Object.assign(page.form, { video_url: first, videoUrl: first, fullVideoUrl: first, assetId: 'stale',
+      storagePath: 'stale', video_clips: [page.form.videoSegment], clips: [page.form.videoSegment] })
+    page.clearVideoAsset()
+    await publish([])
+    assert.doesNotMatch(JSON.stringify(saveCalls.at(-1)), /first\.mp4|second\.mp4|stale/)
+    add(second)
+    await publish([second])
+    console.log('Admin publish → local store → detail clip counts: 0, 1, 2, 1, 0, 1, 0, 1')
+  } finally {
+    if (fs.existsSync(dataPath)) fs.unlinkSync(dataPath)
+  }
+}
+
+async function testPendingImport(action, position) {
+  const dataPath = new URL(`../server/local-data/test-pending-${process.pid}-${action}-${position}.json`, import.meta.url)
+  const store = createWordStore({ dataPath })
+  const clips = ['first', 'second'].map((name, i) => ({
+    clipId: name, videoUrl: `https://fixture.invalid/${name}.mp4`, startSec: i * 10, endSec: i * 10 + 8
+  }))
+  const target = publishedWord('Asia-X', {
+    videoClips: clips, videoSegment: clips[0], video_url: clips[0].videoUrl,
+    illustrationImage: { url: 'https://fixture.invalid/image.png' },
+    audioUrl: 'https://fixture.invalid/voice.mp3', bookPage: 66, tip: 'retain this',
+    parts: [{ text: 'a', meaning: 'part' }], examples: [{ english: 'Example.' }]
+  })
+  const neighbor = publishedWord('asia-X', { videoClips: clips, bookPage: 33 })
+  try {
+    await store.replaceWords([target, neighbor])
+    const { page, saveCalls } = createHarness({ store, serverWords: await store.listWords() })
+    await page.refreshPublishedWordsFromServer()
+    page.applySelectedEntry(page.words.find(w => w.id === target.id), 'uploaded')
+    const row = { id: target.id, meaning: 'updated' }
+    if (action === 'empty') row.videoClips = []
+    if (['remove', 'partial', 'clear', 'replace', 'clearAgain'].includes(action)) row.videoClips = clips
+    const rows = action === 'single' ? [] : [{ id: '-ia', meaning: 'new' }, { id: neighbor.id, meaning: 'neighbor' }]
+    rows.splice(position, 0, row)
+    page.importText = JSON.stringify(rows)
+    page.importWordsFromJson()
+    assert.equal(page.pendingWords[position]?.id, target.id, page.importResult)
+    page.applySelectedEntry(page.pendingWords[position], 'pending')
+    let expected = clips.map(c => c.videoUrl)
+    if (action === 'remove' || action === 'partial') {
+      page.removeVideoClip(0)
+      expected.shift()
+      if (action === 'remove') {
+        page.removeVideoClip(0)
+        expected = []
+      }
+    }
+    if (['clear', 'replace', 'clearAgain', 'clearText'].includes(action)) {
+      page.clearVideoAsset()
+      assert.ok(!('_providedFields' in page.buildServerWordPayload(page.form)))
+      expected = []
+      if (action === 'replace') {
+        expected.push('https://fixture.invalid/replacement.mp4')
+        page.handleVideoUrlInput({ detail: { value: expected[0] } })
+        Object.assign(page.form.video, { startSec: 0, endSec: 9 })
+        assert.equal(page.commitCurrentVideoClip(), true)
+      }
+    }
+    if (action === 'clearAgain' || action === 'textAgain') {
+      page.importText = JSON.stringify({ id: target.id, meaning: 'updated again' })
+      page.importWordsFromJson()
+    }
+    if (action === 'single') await page.publishCurrent()
+    else page.commitPendingWordsToDrafts()
+    assert.equal(page.form.id, rows[0].id)
+    assert.equal(page.pendingWords.length, 0)
+    if (action === 'single') await page.publishCurrent()
+    else await page.publishAllDrafts()
+    assert.ok(saveCalls.some(w => w.id === target.id), page.saveState)
+    const read = async id => (await store.findWordDetailContext(id)).word
+    const saved = await read(target.id)
+    assert.equal(saved.id, target.id)
+    assert.equal(saved.meaning, action.endsWith('Again') ? 'updated again' : 'updated')
+    assert.deepEqual(saved.videoClips.map(c => c.videoUrl), expected)
+    assert.equal(saved.illustrationImage.url, target.illustrationImage.url)
+    assert.equal(saved.audioUrl, target.audioUrl)
+    assert.equal(saved.bookPage, 66)
+    assert.equal(saved.tip, target.tip)
+    assert.equal(saved.parts[0].text, 'a')
+    assert.equal(saved.examples[0].english, 'Example.')
+    assert.equal(saved.explanation, target.explanation)
+    assert.ok(!('_providedFields' in saved))
+    const anon = toFeaturedTextWord(saved)
+    assert.equal(anon.videoClips.length, expected.length)
+    assert.equal(anon.access.hasIllustrationImage, true)
+    if (!expected.length || action === 'replace') assert.doesNotMatch(JSON.stringify(saved), /first\.mp4|second\.mp4/)
+    if (!expected.length) assert.ok(!toFeaturedTextWord({ ...saved, illustrationImage: {} }).access.mediaLoginRequired)
+    const other = await read(neighbor.id)
+    assert.deepEqual(other.videoClips.map(c => c.videoUrl), clips.map(c => c.videoUrl))
+    assert.equal(other.bookPage, 33)
+    if (action !== 'single') {
+      assert.equal(other.meaning, 'neighbor')
+      assert.equal((await read('-ia')).meaning, 'new')
+    }
+    console.log('Pending → publish → reread', action, position, expected.length, 'clips, image, audio, p.66 retained')
+  } finally {
+    if (fs.existsSync(dataPath)) fs.unlinkSync(dataPath)
+  }
+}
+
+async function testPendingManualEdit(action, position) {
+  const dataPath = new URL(`../server/local-data/test-manual-${process.pid}-${action}-${position}.json`, import.meta.url)
+  const store = createWordStore({ dataPath })
+  const clips = ['one', 'two'].map((clipId, i) => ({
+    clipId, videoUrl: `https://fixture.invalid/${clipId}.mp4`, startSec: i * 10, endSec: i * 10 + 8
+  }))
+  const hasClips = ['edit', 'append', 'replace', 'text', 'clearFields', 'refill'].includes(action)
+  const target = publishedWord('Athens', {
+    phonetic: '/old/', videoClips: hasClips ? clips : [], bookPage: 66,
+    illustrationImage: { url: 'https://fixture.invalid/image.png', title: 'original' },
+    audioUrl: 'https://fixture.invalid/audio.mp3', parts: [{ text: 'a', meaning: 'part' }]
+  })
+  const neighbor = publishedWord('athens', { phonetic: '/other/', videoClips: clips, bookPage: 33 })
+  const single = action === 'single'
+  const newUrl = 'https://fixture.invalid/manual.mp4'
+  try {
+    await store.replaceWords([target, neighbor])
+    const { page, saveCalls } = createHarness({ store, serverWords: await store.listWords() })
+    await page.refreshPublishedWordsFromServer()
+    const rows = single ? [] : [{ id: neighbor.id, meaning: 'neighbor' }]
+    rows.splice(position, 0, { id: target.id, meaning: 'updated' })
+    page.importText = JSON.stringify(single ? rows[0] : rows)
+    page.importWordsFromJson()
+    page.selectEntry(target.id)
+    assert.equal(page.form.id, target.id, page.importResult)
+    const expected = hasClips ? clips.slice() : []
+    const editedText = action === 'text' || action === 'switch'
+    if (editedText) {
+      page.form.phonetic = '/new/'
+      page.form.explanation = '手动补充的完整意象'
+    }
+    if (action === 'clearFields') {
+      page.form.phonetic = ''
+      page.form.explanation = ''
+      page.removePart(0)
+      page.clearPronunciationAudioAsset()
+      page.form.illustrationImage.title = 'manual title'
+    } else if (action === 'refill') {
+      page.loadVideoClipForEditing(1)
+      page.cancelVideoClipEditing()
+      page.selectEntry(neighbor.id)
+      const pending = page.pendingWords.find(word => word.id === target.id)
+      for (const key of ['phonetic', 'explanation', 'videoClips', 'illustrationImage', 'pronunciationAudio', 'parts']) {
+        assert.equal(pending._providedFields[key], false, key)
+      }
+    } else if (action !== 'text') {
+      if (action === 'replace') {
+        page.clearVideoAsset()
+        expected.length = 0
+      }
+      if (action === 'edit') {
+        page.loadVideoClipForEditing(1)
+        assert.equal(page.editingClipIndex, 1)
+        expected.pop()
+      }
+      page.handleVideoUrlInput({ detail: { value: newUrl } })
+      Object.assign(page.form.video, { startSec: '0', endSec: '10' })
+      assert.equal(page.commitCurrentVideoClip(), true)
+      expected.push({ videoUrl: newUrl, startSec: 0, endSec: 10 })
+    }
+    if (action === 'switch') {
+      page.selectEntry(neighbor.id)
+      assert.equal(page.form.id, neighbor.id)
+      page.selectEntry(target.id)
+      assert.equal(page.form.videoClips[0].url, newUrl)
+      assert.equal(page.form.phonetic, '/new/')
+    }
+    if (single) await page.publishCurrent()
+    else page.commitPendingWordsToDrafts()
+    assert.equal(page.pendingWords.length, 0, page.saveState)
+    const draft = page.words.find(word => word.id === target.id)
+    assert.equal(draft.status, 'draft')
+    if (single) await page.publishCurrent()
+    else await page.publishAllDrafts()
+    const saved = (await store.findWordDetailContext(target.id)).word
+    const payload = saveCalls.find(word => word.id === target.id)
+    assert.ok(payload, page.saveState)
+    const clipValues = list => list.map(({ videoUrl, startSec, endSec }) => ({ videoUrl, startSec, endSec }))
+    for (const word of [saved, payload, plain(draft)]) {
+      assert.deepEqual(clipValues(word.videoClips), clipValues(expected), action)
+      assert.equal(word.meaning, 'updated')
+      if (action === 'clearFields') {
+        assert.equal(word.phonetic, '')
+        assert.equal(word.explanation, '')
+        assert.equal(word.parts.length, 0)
+        assert.equal(word.audioUrl, '')
+        assert.equal(word.illustrationImage.title, 'manual title')
+      } else {
+        assert.equal(word.phonetic, editedText ? '/new/' : target.phonetic)
+        assert.equal(word.explanation, editedText ? '手动补充的完整意象' : target.explanation)
+        assert.equal(word.audioUrl, target.audioUrl)
+        assert.equal(word.parts[0].text, 'a')
+      }
+      assert.equal(word.illustrationImage.url, target.illustrationImage.url)
+      assert.equal(word.bookPage, target.bookPage)
+      assert.ok(!Object.hasOwn(word, '_providedFields'))
+    }
+    assert.doesNotMatch(JSON.stringify(saveCalls), /_providedFields|resetVideo/)
+    if (action === 'replace') assert.doesNotMatch(JSON.stringify(saved), /one\.mp4|two\.mp4/)
+    const other = (await store.findWordDetailContext(neighbor.id)).word
+    assert.equal(other.meaning, single ? neighbor.meaning : 'neighbor')
+    assert.equal(other.phonetic, neighbor.phonetic)
+    assert.equal(other.explanation, neighbor.explanation)
+    assert.equal(other.bookPage, neighbor.bookPage)
+    assert.deepEqual(clipValues(other.videoClips), clipValues(clips))
+    console.log('P2-06 pending → draft → publish → reread', action, position, expected.length, 'clips')
+  } finally {
+    if (fs.existsSync(dataPath)) fs.unlinkSync(dataPath)
+  }
+}
+
+function testRawImportTimes() {
+  const { page, saveCalls } = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('study')] } })
+  const url = 'https://fixture.invalid/a.mp4'
+  for (const field of ['startSec', 'endSec', 'start_sec', 'end_sec']) {
+    for (const value of ['broken', '   ', -1, true, false, [], [1], {}, 'Infinity', '1e999']) {
+      const clip = { videoUrl: url, endSec: 10, [field]: value }
+      for (const source of [clip, { video: clip }, { videoClips: [clip] }, { video_clips: [clip] }, { clips: [clip] }]) {
+        page.importText = JSON.stringify([{ id: 'first' }, { id: 'Athens', ...source }])
+        page.importWordsFromJson()
+        assert.equal(page.pendingWords.length, 0, page.importText)
+        assert.ok(page.importResult.includes('Athens') && page.importResult.includes(field), page.importResult)
+      }
+    }
+  }
+  page.importText = '[{"id":"Athens","videoClips":[{"startSec":1e999,"endSec":10}]}]'
+  page.importWordsFromJson()
+  assert.equal(page.pendingWords.length, 0)
+  assert.equal(saveCalls.length, 0)
+  const rows = [undefined, null, '', 0, '0', 0.25, '1.5'].map((startSec, i) =>
+    ({ id: 'valid' + i, videoClips: [{ videoUrl: url, startSec, endSec: '10.5' }] }))
+  rows.push({ id: 'legacy', video: { url, start_sec: '5', end_sec: '10' } }, { id: 'text' })
+  page.importText = JSON.stringify(rows)
+  page.importWordsFromJson()
+  assert.equal(page.pendingWords.length, rows.length, page.importResult)
+  assert.equal(page.pendingWords.find(w => w.id === 'legacy').video.startSec, 5)
+  console.log('P2-05: invalid raw imports rejected, missing, decimal and legacy times accepted')
+}
+
+for (const [action, position] of [['single', 0], ['text', 0], ['text', 1], ['text', 2], ['empty', 0],
+  ['clear', 0], ['clear', 1], ['clearText', 2], ['remove', 2], ['partial', 1], ['replace', 2],
+  ['clearAgain', 1], ['textAgain', 0]]) {
+  await testPendingImport(action, position)
+}
+for (const [action, position] of [['single', 0], ['batch', 0], ['batch', 1], ['text', 1],
+  ['switch', 0], ['edit', 1], ['append', 0], ['replace', 1], ['clearFields', 0], ['refill', 0]]) {
+  await testPendingManualEdit(action, position)
+}
+testRawImportTimes()
+await testVideoPublishCycle()
+await testLeadingHyphenEntriesSaveAndPublish()
+await testLeadingHyphenImportAndLetterGroups()
+await testLeadingHyphenValidationStillRejectsInvalidEntries()
+await testManualVideoUrlUpdatesSourceAndSavedClip()
+await testManualVideoUrlCancelAndDirectPublish()
+await testCaseDistinctPublishKeepsBothEntries()
+await testSingleCaseDistinctPublishAndSelection()
+await testFailedPublishRejectsDifferentServerId()
+await testWriteIdentityCannotFallBackToNamesOrAliases()
+await testFailedRenameDoesNotCreateDuplicateOnDraftSave()
+await testDuplicateIdsCannotDriveAmbiguousActions()
+testCurrentDraftSaveIsAtomicAndScoped()
+await testSinglePublishValidationScope()
+await testBatchPublishValidatesOnlyItsDrafts()
+await testEmptyVideoPlaceholderIsNotAClip()
+testPrototypeNamesAreValidWordIds()
 await testSeedAndPublishedRefresh()
 await testRealDraftWins()
 await testUnsafeSessionEditsBlockRefresh()
