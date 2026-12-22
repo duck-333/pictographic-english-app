@@ -179,7 +179,7 @@
           </view>
         </view>
 
-        <view v-if="showFeaturedMediaLogin" class="access-lock-card card">
+        <view v-if="featuredMediaLoginText" class="access-lock-card card">
           <text class="access-lock-title">{{ featuredMediaLoginText }}</text>
           <button class="access-lock-button" hover-class="button-pressed" @tap="goMine">去登录</button>
         </view>
@@ -534,15 +534,17 @@ export default {
       })
     },
     videoClips() {
-      if (!this.word) return []
-      if (Array.isArray(this.word.videoClips) && this.word.videoClips.length) {
-        return this.word.videoClips
-      }
-      const legacyClip = this.word.videoSegment || this.word.video || {}
-      if (this.hasVideoPayload(legacyClip)) {
-        return [legacyClip]
-      }
-      return []
+      if (!this.word || !this.canAccessFullContent || this.showFeaturedMediaLogin) return []
+      const clips = Array.isArray(this.word.videoClips) && this.word.videoClips.length
+        ? this.word.videoClips
+        : [this.word.videoSegment || this.word.video]
+      return clips.filter(clip => {
+        if (!clip) return false
+        const url = clip.videoUrl || clip.url
+        const start = clip.startSec == null || clip.startSec === '' ? 0 : clip.startSec
+        return typeof url === 'string' && /^(?:https?|cloud):\/\/\S+$/i.test(url.trim()) && isPlayableMediaUrl(url) &&
+          Number.isFinite(start) && start >= 0 && Number.isFinite(clip.endSec) && clip.endSec > start
+      })
     },
     displayVideoClips() {
       return this.videoClips.map((clip, index) => {
@@ -560,7 +562,7 @@ export default {
       })
     },
     hasVideoData() {
-      return ENABLE_VIDEO_MODULE && !this.showFeaturedMediaLogin && this.videoClips.length > 0
+      return ENABLE_VIDEO_MODULE && this.videoClips.length > 0
     },
     learningTabs() {
       if (!this.word) return []
@@ -608,7 +610,7 @@ export default {
     },
     activeVideoUrl() {
       const video = this.activeVideo || {}
-      return video.videoUrl || video.url || ''
+      return (video.videoUrl || video.url || '').trim()
     },
     isFullVideoMode() {
       return this.videoPlaybackMode === 'full'
@@ -743,7 +745,14 @@ export default {
       return this.accessReason === 'FEATURED_WORD_FREE' && this.accessInfo.mediaLoginRequired === true
     },
     featuredMediaLoginText() {
-      return this.videoClips.length ? '当前未登录，视频片段登录后可播放' : '当前未登录，示意图登录后可查看'
+      if (!this.showFeaturedMediaLogin) return ''
+      // Only the new projection guarantees that anonymous metadata represents real clips.
+      const hasImage = this.accessInfo.hasIllustrationImage
+      const hasClips = Array.isArray(this.word.videoClips) && this.word.videoClips.length > 0
+      if (typeof hasImage !== 'boolean') return '当前未登录，登录后可查看相关学习内容'
+      if (hasImage && hasClips) return '当前未登录，登录后可查看示意图并播放视频片段'
+      if (hasImage) return '当前未登录，示意图登录后可查看'
+      return hasClips ? '当前未登录，视频片段登录后可播放' : ''
     },
     isLoginRequiredAccess() {
       return this.accessReason === 'LOGIN_REQUIRED'
@@ -761,7 +770,7 @@ export default {
     },
     accessLockDescription() {
       if (this.isLoginRequiredAccess) {
-        return '登录后可查看象形拆解、完整意象、视频片段和完整讲解视频。'
+        return '登录后即可查看象形拆解、完整意象等学习内容。'
       }
       if (this.isQuotaInsufficientAccess) {
         return '开通会员或获取更多次数后，可以继续查看完整学习内容。'
@@ -999,7 +1008,7 @@ export default {
       this.scrollToSection('section-video')
     },
     scrollToSection(targetId) {
-      if (!targetId) return
+      if (!targetId || (targetId === 'section-video' && !this.hasVideoData)) return
       uni.pageScrollTo({
         selector: `#${targetId}`,
         duration: 260,
@@ -1010,22 +1019,6 @@ export default {
           })
         }
       })
-    },
-    hasVideoPayload(clip) {
-      const source = clip || {}
-      return Boolean(
-        source.videoUrl ||
-          source.url ||
-          source.assetId ||
-          source.storagePath ||
-          source.segmentTitle ||
-          source.title ||
-          source.focus ||
-          source.targetPart ||
-          source.note ||
-          Number(source.startSec || 0) > 0 ||
-          Number(source.endSec || 0) > 0
-      )
     },
     formatClipRange(clip) {
       const source = clip || {}

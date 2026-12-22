@@ -113,6 +113,14 @@ export function normalizeIllustrationImage(image) {
   return Object.values(normalized).some((value) => value) ? normalized : {}
 }
 
+function normalizeClipSecond(value) {
+  if (value == null || value === '') return 0
+  const seconds = typeof value === 'string' && value.trim() ? Number(value) : value
+  // An invalid time must stay invalid across repeated reads and JSON serialization.
+  // NaN becomes null in JSON, which older clients interpret as a missing start (0).
+  return Number.isFinite(seconds) ? seconds : -1
+}
+
 export function normalizeVideoSegment(segment) {
   const source = segment || {}
   const segmentTitle = source.segmentTitle || source.segment_title || source.title || ''
@@ -120,8 +128,8 @@ export function normalizeVideoSegment(segment) {
     ...source,
     clipId: source.clipId || source.clip_id || source.id || '',
     videoUrl: source.videoUrl || source.video_url || source.url || '',
-    startSec: Number(source.startSec || source.start_sec || 0),
-    endSec: Number(source.endSec || source.end_sec || 0),
+    startSec: normalizeClipSecond(source.startSec ?? source.start_sec),
+    endSec: normalizeClipSecond(source.endSec ?? source.end_sec),
     segmentTitle,
     title: source.title || segmentTitle,
     focus: source.focus || '',
