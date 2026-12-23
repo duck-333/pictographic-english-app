@@ -479,6 +479,38 @@ async function testFullFieldRoundTrip() {
   assert.equal(republishedAfterEdit.videoClips[0].endSec, 14)
 }
 
+function testAdminSearchOrder() {
+  const { page } = createHarness()
+  page.words = [
+    ...['star', 'car', 'arc', 'ar-', '-ar-', '-ar', 'ar', 'a-', '-a', '-a-', 'a',
+      'notebook', 'bookshelf', 'book'].map(id => publishedWord(id)),
+    publishedWord('z', { word: 'Arch' }), publishedWord('x', { word: 'arch' }),
+    publishedWord('ant', { meaning: 'AR' }), publishedWord('ar-id', { word: 'bee' }),
+    publishedWord('fox', { phonetic: 'ar', level: 'ar', basicMeaning: 'ar' }),
+    publishedWord('draft', { status: 'draft', word: 'ar' })
+  ]
+  const before = JSON.stringify(page.words)
+  const displayedIds = () => plain(page.letterGroups.flatMap(group => group.words.map(word => word.id)))
+  const original = displayedIds()
+  const search = query => {
+    page.keywordDraft = query
+    page.applyKeywordSearch()
+    return displayedIds()
+  }
+  assert.deepEqual(search('a').slice(0, 4), ['a', '-a', '-a-', 'a-'])
+  for (const query of ['ar', 'AR', '  ar  ']) {
+    assert.deepEqual(search(query), ['ar', '-ar', '-ar-', 'ar-', 'arc', 'x', 'z', 'car', 'star', 'ant', 'ar-id'])
+  }
+  assert.equal(search('ar-')[0], 'ar-')
+  assert.deepEqual(search('book'), ['book', 'bookshelf', 'notebook'])
+  page.clearKeywordSearch()
+  assert.deepEqual(displayedIds(), original)
+  assert.equal(JSON.stringify(page.words), before)
+  page.activeBucket = 'draft'
+  assert.deepEqual(search('ar'), ['draft'])
+}
+
+testAdminSearchOrder()
 await testSeedAndPublishedRefresh()
 await testRealDraftWins()
 await testUnsafeSessionEditsBlockRefresh()
