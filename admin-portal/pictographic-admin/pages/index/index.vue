@@ -139,9 +139,10 @@
 						{{ batchActionLabel }}
 					</button>
 				</view>
-				<scroll-view class="word-list accordion-list" scroll-y>
+				<scroll-view :key="activeBucket + ':' + keyword" class="word-list accordion-list" scroll-y>
 					<view v-for="group in letterGroups" :key="activeBucket + '-' + group.letter" class="letter-group">
 						<view
+							v-if="!keyword"
 							:class="['accordion-head', group.count === 0 ? 'empty' : '', isLetterExpanded(group.letter) ? 'expanded' : '']"
 							@click="toggleLetter(group.letter)"
 						>
@@ -151,7 +152,7 @@
 							<text class="accordion-count">{{ group.count }}</text>
 							<text class="accordion-arrow">{{ isLetterExpanded(group.letter) ? '⌃' : '⌄' }}</text>
 						</view>
-						<view v-if="isLetterExpanded(group.letter)" class="accordion-body">
+						<view v-if="keyword || isLetterExpanded(group.letter)" class="accordion-body">
 							<view
 								v-for="(word, rowIndex) in group.words"
 								:key="word.id + ':' + rowIndex"
@@ -1187,6 +1188,20 @@ function normalizeAdminStatus(status, fallback = 'draft') {
 	return ADMIN_STATUS_VALUES.indexOf(value) > -1 ? value : fallback
 }
 
+// Match the homepage name priorities, but only search the admin's ID and meaning as fallbacks.
+function adminSearchRank(item, name, keyword) {
+	if (name === keyword) return 0
+	if (/^[a-z]+$/.test(keyword) && name.replace(/^-|-$/g, '') === keyword) return 1
+	if (name.startsWith(keyword)) return 2
+	if (name.includes(keyword)) return 3
+	if ([item.id, item.meaning].some(value => String(value || '').toLowerCase().includes(keyword))) return 4
+	return -1
+}
+
+function compareText(left, right) {
+	return left < right ? -1 : left > right ? 1 : 0
+}
+
 const seedWords = [{
 	id: 'study',
 	word: 'study',
@@ -1464,6 +1479,11 @@ export default {
 			]
 		}
 	},
+	watch: {
+		keywordDraft(value) {
+			if (!value && this.keyword) this.clearKeywordSearch()
+		}
+	},
 	computed: {
 		uploadedWords() {
 			return this.words.filter((item) =>
@@ -1503,7 +1523,15 @@ export default {
 			return this.selectedSource !== 'pending' && this.form.status !== 'archived'
 		},
 		filteredWords() {
-			return this.activeWords.filter((item) => this.matchesKeyword(item))
+			const keyword = this.keyword.trim().toLowerCase()
+			if (!keyword) return this.activeWords
+			return this.activeWords.map(item => {
+				const name = String(item.word || '').trim().toLowerCase()
+				return { item, name, rank: adminSearchRank(item, name, keyword) }
+			}).filter(match => match.rank >= 0)
+				.sort((a, b) => a.rank - b.rank || compareText(a.name, b.name) ||
+					compareText(String(a.item.id), String(b.item.id)))
+				.map(match => match.item)
 		},
 		hasBatchSelectionToolbar() {
 			return ['uploaded', 'draft', 'archived'].includes(this.activeBucket)
@@ -1667,8 +1695,13 @@ export default {
 			return this.formatVideoClock(this.videoPreview.durationSec)
 		},
 		letterGroups() {
+			// Regrouping by initial would put weaker matches ahead of exact names.
+			if (this.keyword) {
+				const words = this.filteredWords
+				return words.length ? [{ letter: 'search', words }] : []
+			}
 			const groups = LETTERS.map((letter) => {
-				const words = this.activeWords.filter((item) => this.getFirstLetter(item) === letter && this.matchesKeyword(item))
+				const words = this.activeWords.filter((item) => this.getFirstLetter(item) === letter)
 				return {
 					letter,
 					label: letter,
@@ -1676,7 +1709,7 @@ export default {
 					words
 				}
 			})
-			const otherWords = this.activeWords.filter((item) => !this.getFirstLetter(item) && this.matchesKeyword(item))
+			const otherWords = this.activeWords.filter((item) => !this.getFirstLetter(item))
 			if (otherWords.length) {
 				groups.push({
 					letter: '#',
@@ -4078,11 +4111,6 @@ export default {
 			this.clearBatchSelection(this.activeBucket)
 			if (!normalizedKeyword) {
 				this.expandedLetters = this.defaultExpandedLetters(this.activeWords)
-				return
-			}
-			const firstMatch = this.filteredWords[0]
-			if (firstMatch) {
-				this.ensureLetterExpanded(this.getFirstLetter(firstMatch) || '#')
 			}
 		},
 		clearKeywordSearch() {
@@ -4091,24 +4119,7 @@ export default {
 			this.clearBatchSelection(this.activeBucket)
 			this.expandedLetters = this.defaultExpandedLetters(this.activeWords)
 		},
-		matchesKeyword(item) {
-			const keyword = this.keyword.trim().toLowerCase()
-			if (!keyword) return true
-			return String(item.word || '').toLowerCase().indexOf(keyword) > -1 ||
-				String(item.id || '').toLowerCase().indexOf(keyword) > -1 ||
-				String(item.meaning || '').toLowerCase().indexOf(keyword) > -1
-		},
-		getGroupWords(letter) {
-			const list = this.activeWords
-			if (letter === '#') {
-				return list.filter((item) => !this.getFirstLetter(item) && this.matchesKeyword(item))
-			}
-			return list.filter((item) => this.getFirstLetter(item) === letter && this.matchesKeyword(item))
-		},
 		isLetterExpanded(letter) {
-			if (this.keyword.trim()) {
-				return this.getGroupWords(letter).length > 0
-			}
 			return this.expandedLetters.indexOf(letter) > -1
 		},
 		toggleLetter(letter) {

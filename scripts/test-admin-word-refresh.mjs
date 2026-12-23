@@ -831,6 +831,37 @@ async function testLeadingHyphenEntriesSaveAndPublish() {
   assert.equal(validateWordRecord(root.saveCalls[0]).ok, true)
 }
 
+function testAdminSearchOrder() {
+  const { page } = createHarness()
+  page.words = [
+    ...['star', 'car', 'arc', 'ar-', '-ar-', '-ar', 'ar', 'a-', '-a', '-a-', 'a',
+      'notebook', 'bookshelf', 'book'].map(id => publishedWord(id)),
+    publishedWord('z', { word: 'Arch' }), publishedWord('x', { word: 'arch' }),
+    publishedWord('ant', { meaning: 'AR' }), publishedWord('ar-id', { word: 'bee' }),
+    publishedWord('fox', { phonetic: 'ar', level: 'ar', basicMeaning: 'ar' }),
+    publishedWord('draft', { status: 'draft', word: 'ar' })
+  ]
+  const before = JSON.stringify(page.words)
+  const displayedIds = () => plain(page.letterGroups.flatMap(group => group.words.map(word => word.id)))
+  const original = displayedIds()
+  const search = query => {
+    page.keywordDraft = query
+    page.applyKeywordSearch()
+    return displayedIds()
+  }
+  assert.deepEqual(search('a').slice(0, 4), ['a', '-a', '-a-', 'a-'])
+  for (const query of ['ar', 'AR', '  ar  ']) {
+    assert.deepEqual(search(query), ['ar', '-ar', '-ar-', 'ar-', 'arc', 'x', 'z', 'car', 'star', 'ant', 'ar-id'])
+  }
+  assert.equal(search('ar-')[0], 'ar-')
+  assert.deepEqual(search('book'), ['book', 'bookshelf', 'notebook'])
+  page.clearKeywordSearch()
+  assert.deepEqual(displayedIds(), original)
+  assert.equal(JSON.stringify(page.words), before)
+  page.activeBucket = 'draft'
+  assert.deepEqual(search('ar'), ['draft'])
+}
+
 async function testLeadingHyphenImportAndLetterGroups() {
   const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('study')] } })
   const imported = ['-ia', '-tion', '-ly'].map(id => harness.page.normalizeImportedWord({ id, word: id, meaning: '后缀含义' }))
@@ -842,9 +873,10 @@ async function testLeadingHyphenImportAndLetterGroups() {
   assert.equal(harness.page.words.filter(word => word.status === 'draft').length, 3)
   assert.equal(harness.page.getFirstLetter({ id: '-ia', word: '-ia' }), 'I')
   harness.page.keyword = '-ia'
-  const group = harness.page.letterGroups.find(group => group.letter === 'I')
-  assert(group.words.some(word => word.id === '-ia'), 'a suffix must remain visible in its letter group after search')
+  assert.equal(harness.page.letterGroups[0].words[0].id, '-ia')
   harness.page.keyword = ''
+  const group = harness.page.letterGroups.find(group => group.letter === 'I')
+  assert(group.words.some(word => word.id === '-ia'), 'clearing search must restore the suffix in its letter group')
   await harness.page.publishAllDrafts()
   assert.equal(harness.saveCalls.length, 3)
   for (const word of harness.saveCalls) assert.equal(validateWordRecord(word).ok, true)
@@ -1183,6 +1215,7 @@ for (const [action, position] of [['single', 0], ['batch', 0], ['batch', 1], ['t
 testRawImportTimes()
 await testVideoPublishCycle()
 await testLeadingHyphenEntriesSaveAndPublish()
+testAdminSearchOrder()
 await testLeadingHyphenImportAndLetterGroups()
 await testLeadingHyphenValidationStillRejectsInvalidEntries()
 await testManualVideoUrlUpdatesSourceAndSavedClip()
