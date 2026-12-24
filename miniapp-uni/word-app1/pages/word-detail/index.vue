@@ -139,17 +139,19 @@
 
         <view v-if="hasIllustrationImage" id="section-illustration" class="section card">
           <text class="section-title">示意图</text>
-          <view v-if="!illustrationImageFailed" class="illustration-image-wrap" hover-class="image-pressed" @tap="previewIllustrationImage">
-            <image
-              class="illustration-image"
-              :src="illustrationImage.url"
-              mode="widthFix"
-              :lazy-load="true"
-              @error="handleIllustrationImageError"
-            />
+          <view v-for="(image, index) in illustrationImages" :key="index">
+            <view v-if="!illustrationErrors[index]" class="illustration-image-wrap" hover-class="image-pressed" @tap="previewIllustrationImage(index)">
+              <image
+                class="illustration-image"
+                :src="image.url"
+                mode="widthFix"
+                :lazy-load="true"
+                @error="handleIllustrationImageError(index)"
+              />
+            </view>
+            <text v-else class="illustration-error">图片暂时无法加载。</text>
+            <text v-if="image.caption" class="illustration-caption">{{ image.caption }}</text>
           </view>
-          <text v-else class="illustration-error">图片暂时无法加载。</text>
-          <text v-if="illustrationImageCaption" class="illustration-caption">{{ illustrationImageCaption }}</text>
         </view>
 
         <view v-if="displayExamples.length" id="section-examples" class="section card">
@@ -404,11 +406,12 @@ export default {
       clipPlaybackToken: 0,
       clipPlaybackTimer: null,
       pendingClipAutoplay: false,
+      waitingForSourcePlay: false,
       clipIsSeeking: false,
       resumeAfterSeeking: false,
       pronunciationAudioContext: null,
       pronunciationIsPlaying: false,
-      illustrationImageFailed: false,
+      illustrationErrors: [],
       loading: true,
       loadErrorMessage: '',
       wordAccessClientRequestId: '',
@@ -453,14 +456,14 @@ export default {
     meaningSegments() {
       const meaning = this.word ? this.word.meaning || '' : ''
       // 只匹配义项开头；句点后紧跟英文单词的内容（如 n.example）不作词性处理。
-      const pattern = /(^|[；;])(\s*)(n|v|vt|vi|adj|adv|prep|pron|conj|interj|art|num)\.(?![A-Za-z0-9_])/g
+      const pattern = /(^|[；;\n])([^\S\r\n]*)(n|v|vt|vi|adj|adv|prep|pron|conj|interj|art|num)\.(?![A-Za-z0-9_])/g
       const segments = []
       let cursor = 0
       let seenPartOfSpeech = false
       let match
       while ((match = pattern.exec(meaning)) !== null) {
         // 后续词性前的分号仅用于分行，同一词性内部的分号保持原样。
-        const separator = match[1] && seenPartOfSpeech ? match.index : -1
+        const separator = /[；;]/.test(match[1]) && seenPartOfSpeech ? match.index : -1
         const start = match.index + match[1].length + match[2].length
         const end = pattern.lastIndex
         const textEnd = separator >= 0 ? separator : start
@@ -504,15 +507,15 @@ export default {
         .map((example, index) => normalizeDisplayExample(example, index))
         .filter((example) => example)
     },
-    illustrationImage() {
-      const image = this.word && this.word.illustrationImage
-      return image && typeof image === 'object' ? image : {}
+    illustrationImages() {
+      const word = this.word || {}
+      const images = Array.isArray(word.illustrationImages) && word.illustrationImages.length
+        ? word.illustrationImages : [word.illustrationImage]
+      return images.filter(image => image && isProductionIllustrationImageUrl(image.url))
+        .map(image => ({ url: image.url, caption: normalizeDisplayText(image.alt || image.title) }))
     },
     hasIllustrationImage() {
-      return isProductionIllustrationImageUrl(this.illustrationImage.url)
-    },
-    illustrationImageCaption() {
-      return normalizeDisplayText(this.illustrationImage.alt || this.illustrationImage.title)
+      return this.illustrationImages.length > 0
     },
     displayParts() {
       if (!this.word || !Array.isArray(this.word.parts) || !this.word.parts.length) {
@@ -909,10 +912,11 @@ export default {
       this.enforcingClipBoundary = false
       this.pausedAtClipEnd = false
       this.pendingClipAutoplay = false
+      this.waitingForSourcePlay = false
       this.clipIsSeeking = false
       this.resumeAfterSeeking = false
       this.pronunciationIsPlaying = false
-      this.illustrationImageFailed = false
+      this.illustrationErrors = []
       this.clearClipPlaybackTimer()
     },
     async toggleBookmark() {
@@ -1065,18 +1069,20 @@ export default {
       this.showFullVideoPrompt = false
       this.enforcingClipBoundary = false
       this.pausedAtClipEnd = false
-      this.pendingClipAutoplay = false
+      this.pendingClipAutoplay = Boolean(previousUrl && previousUrl !== this.activeVideoUrl)
+      this.waitingForSourcePlay = this.pendingClipAutoplay
       this.clipIsSeeking = false
       this.resumeAfterSeeking = false
       this.clearClipPlaybackTimer()
-
+      const token = this.clipPlaybackToken
       this.$nextTick(() => {
+        if (token !== this.clipPlaybackToken) return
         if (!this.hasPlayableVideo) {
+          this.pendingClipAutoplay = false
           this.showVideoTip()
           return
         }
-        if (previousUrl && previousUrl !== this.activeVideoUrl) {
-          this.pendingClipAutoplay = true
+        if (this.pendingClipAutoplay) {
           this.scheduleClipPlayback(800, () => {
             this.pendingClipAutoplay = false
             this.playActiveClipFromStart()
@@ -1221,7 +1227,8 @@ export default {
       const value = this.getClipSliderEventValue(event)
       this.showFullVideoPrompt = false
       if (!this.clipIsSeeking) {
-        this.resumeAfterSeeking = this.clipIsPlaying
+        this.resumeAfterSeeking = this.clipIsPlaying || this.pendingClipAutoplay || this.clipIsStarting
+        this.pendingClipAutoplay = false
         this.clearClipPlaybackTimer()
         this.clipIsStarting = false
         const context = this.getVideoContext()
@@ -1236,7 +1243,7 @@ export default {
     handleClipSliderChange(event) {
       if (!this.hasPlayableVideo) return
       const value = this.getClipSliderEventValue(event)
-      this.seekActiveClipToOffset(value, { autoplay: this.resumeAfterSeeking })
+      this.seekActiveClipToOffset(value, { autoplay: this.resumeAfterSeeking || this.pendingClipAutoplay || this.clipIsStarting })
     },
     seekActiveClipToOffset(offsetSeconds, options = {}) {
       const context = this.getVideoContext()
@@ -1244,6 +1251,7 @@ export default {
       const offset = Math.min(Math.max(Number(offsetSeconds || 0), 0), this.activeClipDuration)
       const targetTime = this.getClampedClipTime(this.activeVideoStart + offset)
       const shouldAutoplay = Boolean(options.autoplay && targetTime < this.effectiveVideoEnd - 0.15)
+      this.pendingClipAutoplay = false
       this.showFullVideoPrompt = false
       this.clearClipPlaybackTimer()
       this.clipIsSeeking = false
@@ -1295,14 +1303,14 @@ export default {
         icon: 'none'
       })
     },
-    handleIllustrationImageError() {
-      this.illustrationImageFailed = true
+    handleIllustrationImageError(index) {
+      this.$set(this.illustrationErrors, index, true)
     },
-    previewIllustrationImage() {
-      if (!this.hasIllustrationImage || this.illustrationImageFailed) return
+    previewIllustrationImage(index) {
+      if (!this.illustrationImages[index] || this.illustrationErrors[index]) return
       uni.previewImage({
-        current: this.illustrationImage.url,
-        urls: [this.illustrationImage.url],
+        current: this.illustrationImages[index].url,
+        urls: this.illustrationImages.map(image => image.url),
         fail: () => {
           uni.showToast({
             title: '图片暂时无法预览',
@@ -1379,6 +1387,7 @@ export default {
         this.clipIsStarting = false
         return
       }
+      if (this.clipIsSeeking || this.clipIsStarting || this.clipIsPlaying || this.clipCurrentTime > this.activeVideoStart) return
       this.clipCurrentTime = this.activeVideoStart
       this.clipIsPlaying = false
       this.enforcingClipBoundary = true
@@ -1396,15 +1405,14 @@ export default {
       this.playActiveClipFromStart()
     },
     handleVideoTimeUpdate(event) {
-      if (this.isFullVideoMode) return
+      // The previous source can still report its last position while the new clip loads.
+      if (this.isFullVideoMode || this.waitingForSourcePlay || this.clipIsStarting || this.enforcingClipBoundary) return
       if (!this.hasPlayableVideo) return
       const detail = event && event.detail ? event.detail : {}
       const currentTime = Number(detail.currentTime || 0)
       if (Number.isNaN(currentTime)) return
       if (this.clipIsSeeking) return
       this.clipCurrentTime = currentTime
-
-      if (this.enforcingClipBoundary) return
 
       if (currentTime < this.activeVideoStart - 0.4) {
         const context = this.getVideoContext()
@@ -1434,6 +1442,9 @@ export default {
       this.finishActiveClipPlayback()
     },
     handleVideoPlay() {
+      // canplay and the play() request both precede the new source's actual play event.
+      if (this.pendingClipAutoplay || this.clipIsSeeking) return
+      this.waitingForSourcePlay = false
       if (this.isFullVideoMode) {
         this.fullVideoIsPlaying = true
         this.clipIsStarting = false
@@ -1459,6 +1470,7 @@ export default {
       this.clipIsPlaying = false
     },
     handleVideoEnded() {
+      if (this.waitingForSourcePlay || this.clipIsSeeking || this.clipIsStarting || this.enforcingClipBoundary) return
       if (this.isFullVideoMode) {
         this.fullVideoIsPlaying = false
         this.showFullVideoPrompt = false
@@ -1724,6 +1736,11 @@ export default {
 .meaning,
 .book-page {
   display: block;
+}
+
+.meaning,
+.desc {
+  white-space: pre-wrap;
 }
 
 .meaning {

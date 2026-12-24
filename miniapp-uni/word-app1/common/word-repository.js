@@ -321,6 +321,7 @@ function cloneWord(word) {
     examples: Array.isArray(word.examples) ? word.examples.map((item) => cloneExample(item)) : [],
     siblingIds: Array.isArray(word.siblingIds) ? [...word.siblingIds] : [],
     illustrationImage: cloneIllustrationImage(word.illustrationImage),
+    ...(Array.isArray(word.illustrationImages) ? { illustrationImages: word.illustrationImages.map(cloneIllustrationImage) } : {}),
     pronunciationAudio: clonePronunciationAudio(word.pronunciationAudio),
     audioUrl: word.audioUrl || '',
     videoSegment: word.videoSegment ? { ...word.videoSegment } : {},
