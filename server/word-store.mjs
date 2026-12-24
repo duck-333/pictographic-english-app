@@ -218,15 +218,14 @@ function normalizePublicIllustrationImage(image) {
 
 function normalizePublicWord(source) {
   const word = normalizeWordRecord(source)
-  const illustrationImage = normalizePublicIllustrationImage(
-    source && typeof source === 'object'
-      ? source.illustrationImage || source.illustration_image || word.illustrationImage
-      : word.illustrationImage
-  )
+  const images = Array.isArray(word.illustrationImages)
+    ? word.illustrationImages.map(normalizePublicIllustrationImage).filter(image => image.url)
+    : []
 
   return {
     ...word,
-    illustrationImage
+    illustrationImage: images[0] || normalizePublicIllustrationImage(word.illustrationImage),
+    ...(Array.isArray(word.illustrationImages) ? { illustrationImages: images } : {})
   }
 }
 

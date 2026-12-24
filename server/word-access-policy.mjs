@@ -145,8 +145,10 @@ function isFeaturedClip(clip) {
 export function toFeaturedDetailWord(sourceWord, { includeMedia = false } = {}) {
   const source = cloneObject(sourceWord)
   const clips = Array.isArray(sourceWord?.videoClips) ? sourceWord.videoClips.filter(isFeaturedClip) : []
-  const image = isPlainObject(source.illustrationImage) ? source.illustrationImage : {}
-  const hasIllustrationImage = isProductionIllustrationImageUrl(image.url)
+  const images = (Array.isArray(source.illustrationImages) && source.illustrationImages.length
+    ? source.illustrationImages : [source.illustrationImage])
+    .filter(image => isPlainObject(image) && isProductionIllustrationImageUrl(image.url))
+  const hasIllustrationImage = images.length > 0
   const pickStrings = (record, keys) => Object.fromEntries(keys
     .filter((key) => typeof record[key] === 'string')
     .map((key) => [key, record[key]]))
@@ -166,7 +168,9 @@ export function toFeaturedDetailWord(sourceWord, { includeMedia = false } = {}) 
     }))
   }
   if (includeMedia && hasIllustrationImage) {
-    word.illustrationImage = pickStrings(image, ['url', 'title', 'alt'])
+    const visible = images.map(image => pickStrings(image, ['url', 'title', 'alt']))
+    word.illustrationImage = visible[0]
+    if (visible.length > 1) word.illustrationImages = visible
   }
   const detail = toFullWord(word, {
     reason: 'FEATURED_WORD_FREE', charged: false, chargeAmount: 0,

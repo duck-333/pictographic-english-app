@@ -1,10 +1,11 @@
+import * as review from '../admin-portal/pictographic-admin/common/import-review.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createWordStore } from '../server/word-store.mjs'
-import { toFeaturedDetailWord, toFeaturedTextWord } from '../server/word-access-policy.mjs'
+import { toBasicWord, toFeaturedDetailWord, toFeaturedTextWord } from '../server/word-access-policy.mjs'
 
 import { normalizeWordRecord, validateWordRecord } from '../miniapp-uni/word-app1/common/content-schema.js'
 
@@ -66,7 +67,7 @@ function createHarness(options = {}) {
     navigateTo() {}
   }
   const globals = {
-    uni,
+    review, uni,
     checkAdminAuth: async () => ({}),
     deductAdminUserQuota: async () => ({}),
     getAdminApiToken: () => 'ADMIN_TOKEN',
@@ -77,6 +78,10 @@ function createHarness(options = {}) {
     grantAdminUserMembership: async () => ({}),
     grantAdminUserQuota: async () => ({}),
     issueBookBenefitCode: async () => ({}),
+    listAdminWordsForReview: async () => {
+      const words = plain(options.serverWords || [])
+      return { ok: true, scope: 'review', count: words.length, words }
+    },
     listPublishedAdminWords: async () => {
       listCalls += 1
       if (options.listError) throw options.listError
@@ -119,6 +124,19 @@ function createHarness(options = {}) {
     get listCalls() { return listCalls },
     get writeCalls() { return writeCalls }
   }
+}
+
+// These existing media round trips exercise an explicit decision to accept the
+// provided fields. Default and partial decisions are tested separately below.
+async function acceptIncoming(page) {
+  assert.ok(page.importReview, page.importResult)
+  for (const row of page.importReview.rows) {
+    if (row.action !== 'wait' && !row.queued) continue
+    row.action = row.base ? 'merge' : 'separate'
+    if (row.base) row.edit = plain(row.candidate)
+  }
+  await page.applyImportReview()
+  assert.equal(page.importReview, null, page.importReview?.error)
 }
 
 function publishedWord(id, overrides = {}) {
@@ -866,9 +884,11 @@ async function testLeadingHyphenImportAndLetterGroups() {
   const harness = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('study')] } })
   const imported = ['-ia', '-tion', '-ly'].map(id => harness.page.normalizeImportedWord({ id, word: id, meaning: '后缀含义' }))
   assert.equal(harness.page.validateImportedWords(imported).ok, true)
-  harness.page.stageImportedWords(imported, 3, 0)
+  await harness.page.openImportReview(imported, true)
+  await acceptIncoming(harness.page)
   assert.equal(harness.page.pendingWords.length, 3)
-  harness.page.commitPendingWordsToDrafts()
+  await harness.page.commitPendingWordsToDrafts()
+  await acceptIncoming(harness.page)
   assert.equal(harness.page.pendingWords.length, 0)
   assert.equal(harness.page.words.filter(word => word.status === 'draft').length, 3)
   assert.equal(harness.page.getFirstLetter({ id: '-ia', word: '-ia' }), 'I')
@@ -902,6 +922,272 @@ async function testLeadingHyphenValidationStillRejectsInvalidEntries() {
   assert.equal(duplicate.saveCalls.length, 0, 'duplicate suffix IDs must still be blocked')
 }
 
+async function createDetailView(uni = {}, timer = fn => fn()) {
+  const app = process.env.WORD_APP_DIR
+    ? pathToFileURL(path.resolve(process.env.WORD_APP_DIR) + path.sep)
+    : new URL('../miniapp-uni/word-app1/', import.meta.url)
+  const repository = await import(new URL('common/word-repository.js', app))
+  const clientSchema = await import(new URL('common/content-schema.js', app))
+  const detail = fs.readFileSync(new URL('pages/word-detail/index.vue', app), 'utf8')
+    .split('<script>')[1].split('</script>')[0]
+    .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\r?\n/gm, '').replace('export default', 'return')
+  const component = new Function('deps', `with(deps){${detail}}`)({ ...repository, uni, BottomNav: {}, setTimeout: timer })
+  const view = component.data()
+  for (const [key, method] of Object.entries(component.methods)) view[key] = method.bind(view)
+  for (const [key, getter] of Object.entries(component.computed)) Object.defineProperty(view, key, { get: getter.bind(view) })
+  return { view, clientSchema }
+}
+
+async function testCrossSourceSeek() {
+  const { view } = await createDetailView({}, setTimeout)
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const events = []
+  view.word = { access: { canAccessFull: true }, videoClips: ['a','b','b'].map((id,i) => ({
+    videoUrl: 'https://fixture.invalid/' + id + '.mp4', startSec: i * 10, endSec: i * 10 + 5
+  })) }
+  view.$nextTick = fn => queueMicrotask(fn)
+  view.getVideoContext = () => ({
+    pause() {}, seek: t => events.push(t), play: () => view.handleVideoPlay()
+  })
+  const select = index => view.selectVideoClip({ currentTarget: { dataset: { index } } })
+  select(1)
+  await wait(10)
+  const slider = { detail: { value: 2 } }
+  view.handleClipSliderChanging(slider)
+  view.handleClipSliderChange(slider)
+  view.handleVideoCanPlay()
+  view.handleVideoLoadedMetadata()
+  view.handleVideoEnded()
+  assert(!view.pausedAtClipEnd)
+  await wait(160)
+  view.handleVideoTimeUpdate({ detail: { currentTime: 15.1 } })
+  assert(view.shouldShowFullVideoPrompt)
+  await wait(680)
+  assert.deepEqual(events, [12], 'late canplay and the 800ms fallback must not restart the clip')
+  view.playFullVideoFromPrompt()
+  await wait(150)
+  assert(view.isFullVideoMode && view.currentVideoUrl.endsWith('/b.mp4'))
+  select(0)
+  select(1)
+  await wait(10)
+  const context = view.getVideoContext()
+  view.getVideoContext = () => ({ ...context, play() {} })
+  view.handleVideoCanPlay()
+  view.handleVideoTimeUpdate({ detail: { currentTime: 25 } })
+  view.handleVideoEnded()
+  assert(!view.pausedAtClipEnd)
+  await wait(160)
+  view.handleVideoEnded()
+  assert(!view.pausedAtClipEnd, 'play requested but the new video has not started yet')
+  view.handleVideoPlay()
+  view.getVideoContext = () => context
+  assert(view.clipIsPlaying && events.at(-1) === 10)
+  view.handleVideoEnded()
+  assert(view.shouldShowFullVideoPrompt)
+  select(2)
+  await wait(160)
+  assert(view.clipIsPlaying && events.at(-1) === 20)
+  view.pauseActiveClip()
+  console.log('Cross-source seek, late events, rapid switches and same-source playback passed')
+}
+
+async function testReviewFixes() {
+  const D = 'pictographic-admin:words-draft', P = 'pictographic-admin:pending-imports'
+  const media = name => 'https://fixture.invalid/' + name
+  const serverWords = [
+    publishedWord('book', {
+      explanation: '', tip: 'server tip', bookPage: 39, examples: [{ english: 'Read a book.' }],
+      parts: [{ text: 'b', meaning: 'node' }], audioUrl: media('a.mp3'),
+      illustrationImages: ['a', 'b'].map(id => ({ url: media(id + '.png') })),
+      videoClips: ['a', 'b'].map(id => ({ videoUrl: media(id + '.mp4'), startSec: 1, endSec: 4 }))
+    }),
+    publishedWord('ia-', { status: 'archived' }), publishedWord('off', { status: 'unpublished' }),
+    publishedWord('both', { tip: 'remote' }), publishedWord('other')
+  ]
+  const storage = { [D]: [publishedWord('book', { status: 'draft', explanation: '本机手写', parts: [{ label: 'b' }] }),
+    publishedWord('both', { status: 'draft', tip: 'local' })] }
+  const first = createHarness({ storage, serverWords })
+  const stage = async (p, rows) => {
+    p.importText = JSON.stringify(rows)
+    await p.importWordsFromJson()
+    await p.applyImportReview()
+    assert.equal(p.importReview, null, p.importReview?.error)
+  }
+  await stage(first.page, [...serverWords.map(({id}) => ({id, meaning:'更新'})),
+    { id:'new', meaning:'新增' }, { id:'pair', meaning:'甲' }, { id:'pair', meaning:'乙' }])
+  await stage(first.page, {id:'pair', meaning:'丙'})
+  const { page, saveCalls, storage: disk } = createHarness({ storage:first.storage, serverWords })
+  assert.deepEqual(plain(page.pendingWords.filter(w => w.id === 'pair').map(w => w.meaning)), ['丙','甲','乙'])
+  await page.commitPendingWordsToDrafts()
+  const rows = page.importReview.rows
+  assert.equal(rows.find(r => r.id === 'ia-').hidden, '已归档')
+  assert.equal(rows.find(r => r.id === 'off').hidden, '已撤下')
+  assert.deepEqual(rows.find(r => r.id === 'both').conflicts, ['tip'])
+  await page.applyImportReview({ keys:rows.filter(r => !['new','other'].includes(r.id)).map(r => r.key), action:'replace' })
+  assert.match(page.importResult, /成功 1 条，失败 0 条，跳过 6 条/)
+  assert.equal(disk[P].length,8)
+  assert.equal(page.form.id, 'book')
+  page.saveCurrentAsDraft()
+  await page.publishCurrent()
+  const saved = saveCalls[0]
+  assert.equal(saved.meaning, '更新')
+  assert.equal(saved.explanation, '本机手写')
+  assert.equal(saved.parts[0].meaning, 'node')
+  assert.equal(saved.tip, 'server tip')
+  assert.equal(saved.bookPage, 39)
+  assert.equal(saved.examples[0].english, 'Read a book.')
+  assert.equal(saved.audioUrl, media('a.mp3'))
+  assert.equal(saved.videoClips.length, 2)
+  assert.equal(saved.illustrationImages.length, 2)
+  await page.commitPendingWordsToDrafts()
+  const get = id => page.importReview.rows.find(r => r.id === id)
+  get('new').action = 'wait'
+  get('ia-').action = 'replace'
+  await page.applyImportReview()
+  assert.match(page.importReview.error, /恢复/)
+  get('ia-').restore = true
+  get('both').action = 'replace'
+  await page.applyImportReview()
+  assert.match(page.importReview.error, /逐项确认/)
+  Object.assign(get('both'), { action:'merge', edit:plain(get('both').base), decisions:{tip:true} })
+  const pair = page.importReview.rows.filter(r => r.id === 'pair')
+  pair[1].action = 'separate'
+  await page.applyImportReview()
+  assert.equal(page.words.find(w => w.id === 'ia-').status, 'draft')
+  assert.equal(page.words.find(w => w.id === 'both').tip, 'local')
+  assert.equal(page.words.find(w => w.id === 'pair').meaning, '甲')
+  assert.deepEqual(disk[P].filter(w => w.id === 'pair').map(w => w.meaning), ['丙','乙'])
+  assert.equal(saveCalls.length,1)
+  console.log('Review: server fields, local edits, conflicts, hidden statuses, versions and selected batch passed')
+}
+
+async function testReviewAppend() {
+  assert.equal(review.appendText('甲\n乙\r\n \n', '\n\n丙\n丁'), '甲\n乙\n丙\n丁')
+  assert.equal(review.appendText('甲乙', '乙'), '甲乙\n乙')
+  assert.equal(review.appendText('甲', '甲'), '甲')
+  assert.equal(review.appendText(' \n', '乙'), '乙')
+  assert.equal(review.appendText('甲', ''), '甲')
+  const url = name => 'https://fixture.invalid/' + name
+  const clip = (name, startSec, title) => ({ videoUrl: name && url(name), startSec, endSec: startSec + 5, title, focus: title, note: title })
+  const image = (name, assetId) => ({ url: url(name), assetId, alt: name, title: name, provider: 'test' })
+  const original = publishedWord('book', {
+    meaning: 'n.书；书籍', explanation: '第一行\n第二行', audioUrl: url('old.mp3'),
+    illustrationImages: [image('a.png', 'a'), image('b.png', 'b')],
+    videoClips: [clip('a.mp4', 0, '手工'), clip('a.mp4', 5, '原二')]
+  })
+  const incoming = {
+    id: 'book', meaning: 'v.预订；预约', explanation: '\n新增讲解', audioUrl: url('new.mp3'),
+    illustrationImages: [image('a2.png', 'a'), image('b.png', 'other'), image('c.png', 'c'), image('d.png', 'd')],
+    video: { url: url('b.mp4') },
+    videoClips: [clip('a.mp4', 0, '重复'), clip('', 0, '新一'), clip('c.mp4', 0, '新二'), clip('', 5, '新三'), clip('c.mp4', 0, '重复')]
+  }
+  const dataPath = new URL(`../server/local-data/test-merge-${process.pid}-${Date.now()}.json`, import.meta.url)
+  const store = createWordStore({ dataPath })
+  try {
+    const { page, storage } = createHarness({ storage: { 'pictographic-admin:words-draft': [original] } })
+    const analyze = fields => review.analyze(page, [page.normalizeImportedWord({ id: 'book', ...fields })], [], true)[0]
+    const legacy = analyze({ video: { ...clip('b.mp4', 0, '单段'), clipId: 'legacy' } })
+    assert.deepEqual(plain(legacy.candidate.videoClips.map(c => c.clipId)), ['legacy'])
+    assert.equal(review.appendMedia(legacy, 'videoClips').result.length, 3)
+    const missing = analyze({ meaning: '新释义', videoClips: [clip('', 0, '缺地址')], illustrationImages: [{}] })
+    const staged = review.resolvedWord(page, missing, true)
+    assert.equal(staged.videoClips.length, 2)
+    assert.equal(staged.illustrationImages.length, 2)
+    assert.equal(staged._providedFields.videoClips, false)
+    assert.equal(staged._providedFields.illustrationImage, false)
+    page.importText = JSON.stringify(incoming)
+    await page.importWordsFromJson()
+    await acceptIncoming(page)
+    await page.commitPendingWordsToDrafts()
+    const row = page.importReview.rows[0]
+    const quick = review.resolvedWord(page, { ...row, action: 'replace' }, false)
+    assert.equal(quick.meaning, incoming.meaning)
+    assert.equal(quick.audioUrl, original.audioUrl)
+    assert.equal(quick.videoClips.length, 2)
+    assert.equal(quick.illustrationImages[0].url, url('a.png'))
+    const source = fs.readFileSync(new URL('../../components/import-review/import-review.vue', ADMIN_PAGE_PATH), 'utf8')
+    const script = source.split('<script>')[1].split('</script>')[0].replace(/^import .*$/m, '').replace('export default', 'return')
+    const component = new Function('deps', `with(deps){${script}}`)(review)
+    const dialog = { ...component.methods, current: row, $set: (obj, k, v) => { obj[k] = v } }
+    dialog.choose('merge')
+    dialog.media = component.computed.media.call(dialog)
+    assert.equal(dialog.media.illustrationImage.incomingCount, 4)
+    assert.equal(dialog.media.videoClips.originalCount, 2)
+    assert.equal(dialog.media.videoClips.incomingCount, 5)
+    for (const key of ['meaning', 'explanation', 'videoClips', 'illustrationImage']) {
+      dialog.appendField(key)
+      const previous = plain(row.edit[key])
+      dialog.useField(key, row.candidate)
+      dialog.useField(key, row.base)
+      dialog.appendField(key)
+      dialog.appendField(key)
+      assert.deepEqual(plain(row.edit[key]), previous)
+    }
+    row.edit.explanation += '（修订）'
+    await page.applyImportReview()
+    assert.equal(page.importReview, null, page.importReview?.error)
+    const reloaded = createHarness({ storage, store }).page
+    assert.equal(reloaded.form.status, 'draft')
+    assert.equal(reloaded.form.videoClips.length, 5)
+    assert.equal(reloaded.form.illustrationImages.length, 4)
+    await reloaded.publishCurrent()
+    const saved = (await store.findWordDetailContext('book')).word
+    const refreshed = reloaded.normalizeServerWord(saved)
+    assert.equal(refreshed.meaning, 'n.书；书籍\nv.预订；预约')
+    assert.equal(refreshed.explanation, '第一行\n第二行\n新增讲解（修订）')
+    assert.equal(refreshed.audioUrl, original.audioUrl)
+    assert.equal(new Set(saved.videoClips.map(c => c.clipId)).size, 5)
+    assert.deepEqual(saved.videoClips.map(c => c.focus), ['手工', '原二', '新一', '新二', '新三'])
+    assert.deepEqual(saved.illustrationImages.map(i => i.assetId), ['a', 'b', 'c', 'd'])
+    assert.equal(saved.illustrationImage.url, url('a.png'))
+    assert.equal(toBasicWord(saved).illustrationImages, undefined)
+    assert.equal(toFeaturedTextWord(saved).illustrationImages, undefined)
+    assert(!validateWordRecord({ ...saved, illustrationImages: [image('a.png', 'a'), { url: 'blob:bad' }] }).ok)
+    let preview
+    const { view, clientSchema } = await createDetailView({ previewImage: options => { preview = options } })
+    view.word = clientSchema.normalizeWordRecord(toFeaturedDetailWord(saved, { includeMedia: true }))
+    assert.equal(view.meaningSegments.map(s => s.text).join(''), saved.meaning)
+    assert.deepEqual(view.meaningSegments.filter(s => s.italic).map(s => s.text), ['n.', 'v.'])
+    assert.equal(view.fullImageryText, saved.explanation)
+    view.previewIllustrationImage(2)
+    assert.equal(preview.current, url('c.png'))
+    assert.deepEqual(preview.urls, ['a.png', 'b.png', 'c.png', 'd.png'].map(url))
+    view.$nextTick = cb => cb()
+    let seek, playing
+    view.getVideoContext = () => ({
+      seek: seconds => { seek = seconds },
+      play: () => { playing = view.currentVideoUrl; view.handleVideoPlay() },
+      pause: () => { playing = null }
+    })
+    const schedule = view.scheduleClipPlayback
+    view.scheduleClipPlayback = (delay, callback) => {
+      if (view.pendingClipAutoplay) {
+        view.handleVideoTimeUpdate({ detail: { currentTime: 5.38 } })
+        view.handleVideoEnded()
+        assert.equal(view.pausedAtClipEnd, false, 'old source cannot finish the new clip')
+      }
+      schedule(delay, callback)
+    }
+    for (const [i, name] of ['a', 'a', 'b', 'c', 'b'].entries()) {
+      view.selectVideoClip({ currentTarget: { dataset: { index: i } } })
+      assert.equal(view.currentVideoUrl, url(name + '.mp4'))
+      assert.equal(view.hasPlayableVideo, true)
+      assert.equal(view.activeVideoStart, [0, 5, 0, 0, 5][i])
+      assert.equal(view.activeVideoEnd, view.activeVideoStart + 5)
+      assert.equal(playing, view.currentVideoUrl)
+      assert.equal(seek, view.activeVideoStart)
+      view.handleVideoTimeUpdate({ detail: { currentTime: view.activeVideoEnd } })
+      assert.equal(playing, null)
+      view.playFullVideoFromPrompt()
+      assert.equal(playing, view.activeVideoUrl)
+      assert.equal(seek, 0)
+    }
+    console.log('Review → draft → publish → detail: two text fields, four images, five clips passed')
+  } finally {
+    if (fs.existsSync(dataPath)) fs.unlinkSync(dataPath)
+  }
+}
+
 async function testVideoPublishCycle() {
   const dataPath = new URL(`../server/local-data/test-video-cycle-${process.pid}-${Date.now()}.json`, import.meta.url)
   const store = createWordStore({ dataPath })
@@ -912,18 +1198,7 @@ async function testVideoPublishCycle() {
     bookPage: 63, audioUrl: 'https://fixture.invalid/audio.mp3',
     illustrationImage: { url: 'https://fixture.invalid/image.png' }
   })
-  const app = process.env.WORD_APP_DIR
-    ? pathToFileURL(path.resolve(process.env.WORD_APP_DIR) + path.sep)
-    : new URL('../miniapp-uni/word-app1/', import.meta.url)
-  const repository = await import(new URL('common/word-repository.js', app))
-  const clientSchema = await import(new URL('common/content-schema.js', app))
-  const detail = fs.readFileSync(new URL('pages/word-detail/index.vue', app), 'utf8')
-    .split('<script>')[1].split('</script>')[0]
-    .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\r?\n/gm, '').replace('export default', 'return')
-  const component = new Function('deps', `with(deps){${detail}}`)({ ...repository, BottomNav: {} })
-  const view = component.data()
-  for (const [key, method] of Object.entries(component.methods)) view[key] = method.bind(view)
-  for (const [key, getter] of Object.entries(component.computed)) Object.defineProperty(view, key, { get: getter.bind(view) })
+  const { view, clientSchema } = await createDetailView()
   const { page, saveCalls } = createHarness({ store, serverWords: [word] })
   await page.refreshPublishedWordsFromServer()
   page.applySelectedEntry(page.words.find(w => w.id === word.id), 'uploaded')
@@ -999,7 +1274,8 @@ async function testPendingImport(action, position) {
     const rows = action === 'single' ? [] : [{ id: '-ia', meaning: 'new' }, { id: neighbor.id, meaning: 'neighbor' }]
     rows.splice(position, 0, row)
     page.importText = JSON.stringify(rows)
-    page.importWordsFromJson()
+    await page.importWordsFromJson()
+    await acceptIncoming(page)
     assert.equal(page.pendingWords[position]?.id, target.id, page.importResult)
     page.applySelectedEntry(page.pendingWords[position], 'pending')
     let expected = clips.map(c => c.videoUrl)
@@ -1024,10 +1300,12 @@ async function testPendingImport(action, position) {
     }
     if (action === 'clearAgain' || action === 'textAgain') {
       page.importText = JSON.stringify({ id: target.id, meaning: 'updated again' })
-      page.importWordsFromJson()
+      await page.importWordsFromJson()
+      await acceptIncoming(page)
     }
     if (action === 'single') await page.publishCurrent()
-    else page.commitPendingWordsToDrafts()
+    else await page.commitPendingWordsToDrafts()
+    await acceptIncoming(page)
     assert.equal(page.form.id, rows[0].id)
     assert.equal(page.pendingWords.length, 0)
     if (action === 'single') await page.publishCurrent()
@@ -1086,7 +1364,8 @@ async function testPendingManualEdit(action, position) {
     const rows = single ? [] : [{ id: neighbor.id, meaning: 'neighbor' }]
     rows.splice(position, 0, { id: target.id, meaning: 'updated' })
     page.importText = JSON.stringify(single ? rows[0] : rows)
-    page.importWordsFromJson()
+    await page.importWordsFromJson()
+    await acceptIncoming(page)
     page.selectEntry(target.id)
     assert.equal(page.form.id, target.id, page.importResult)
     const expected = hasClips ? clips.slice() : []
@@ -1132,7 +1411,8 @@ async function testPendingManualEdit(action, position) {
       assert.equal(page.form.phonetic, '/new/')
     }
     if (single) await page.publishCurrent()
-    else page.commitPendingWordsToDrafts()
+    else await page.commitPendingWordsToDrafts()
+    await acceptIncoming(page)
     assert.equal(page.pendingWords.length, 0, page.saveState)
     const draft = page.words.find(word => word.id === target.id)
     assert.equal(draft.status, 'draft')
@@ -1175,7 +1455,7 @@ async function testPendingManualEdit(action, position) {
   }
 }
 
-function testRawImportTimes() {
+async function testRawImportTimes() {
   const { page, saveCalls } = createHarness({ storage: { 'pictographic-admin:words-draft': [publishedWord('study')] } })
   const url = 'https://fixture.invalid/a.mp4'
   for (const field of ['startSec', 'endSec', 'start_sec', 'end_sec']) {
@@ -1197,7 +1477,8 @@ function testRawImportTimes() {
     ({ id: 'valid' + i, videoClips: [{ videoUrl: url, startSec, endSec: '10.5' }] }))
   rows.push({ id: 'legacy', video: { url, start_sec: '5', end_sec: '10' } }, { id: 'text' })
   page.importText = JSON.stringify(rows)
-  page.importWordsFromJson()
+  await page.importWordsFromJson()
+  await acceptIncoming(page)
   assert.equal(page.pendingWords.length, rows.length, page.importResult)
   assert.equal(page.pendingWords.find(w => w.id === 'legacy').video.startSec, 5)
   console.log('P2-05: invalid raw imports rejected, missing, decimal and legacy times accepted')
@@ -1212,7 +1493,10 @@ for (const [action, position] of [['single', 0], ['batch', 0], ['batch', 1], ['t
   ['switch', 0], ['edit', 1], ['append', 0], ['replace', 1], ['clearFields', 0], ['refill', 0]]) {
   await testPendingManualEdit(action, position)
 }
-testRawImportTimes()
+await testRawImportTimes()
+await testReviewFixes()
+await testCrossSourceSeek()
+await testReviewAppend()
 await testVideoPublishCycle()
 await testLeadingHyphenEntriesSaveAndPublish()
 testAdminSearchOrder()

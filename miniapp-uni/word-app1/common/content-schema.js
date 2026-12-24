@@ -285,7 +285,10 @@ export function normalizeWordRecord(record) {
         url: source.audioUrl || source.audio_url || source.pronunciationAudioUrl || source.pronunciation_audio_url || ''
       }
   )
-  const illustrationImage = normalizeIllustrationImage(
+  const illustrationImages = Array.isArray(source.illustrationImages)
+    ? source.illustrationImages.map(normalizeIllustrationImage).filter(image => image.url)
+    : []
+  const illustrationImage = illustrationImages[0] || normalizeIllustrationImage(
     source.illustrationImage ||
       source.illustration_image ||
       {}
@@ -307,6 +310,7 @@ export function normalizeWordRecord(record) {
     pictograph: source.pictograph || '',
     richTextHtml: source.richTextHtml || '',
     illustrationImage,
+    ...(Array.isArray(source.illustrationImages) ? { illustrationImages } : {}),
     pronunciationAudio,
     audioUrl: pronunciationAudio.url || '',
     videoTitle: source.videoTitle || (source.video && source.video.title) || '',
@@ -363,6 +367,17 @@ export function validateWordRecord(record) {
       if (rawIllustrationUrl && !isProductionIllustrationImageUrl(rawIllustrationUrl)) {
         errors.push('illustrationImage.url must be a production HTTPS URL')
       }
+    }
+  }
+  if (source.illustrationImages !== undefined) {
+    if (!Array.isArray(source.illustrationImages)) {
+      errors.push('illustrationImages must be an array')
+    } else {
+      source.illustrationImages.forEach((image, index) => {
+        if (!image || typeof image.url !== 'string' || !isProductionIllustrationImageUrl(image.url)) {
+          errors.push(`illustrationImages[${index}].url must be a production HTTPS URL`)
+        }
+      })
     }
   }
   normalized.parts.forEach((part, index) => {

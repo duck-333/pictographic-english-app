@@ -2068,12 +2068,14 @@ export function createApiHandler(options = {}) {
           return
         }
 
+        const review = requestUrl.searchParams.get('scope') === 'review'
         const words = await store.listWords({
-          publishedOnly: true,
+          publishedOnly: !review,
           query: ''
         })
         sendNoStoreJson(res, 200, {
           ok: true,
+          ...(review ? { scope: 'review' } : {}),
           count: words.length,
           words
         })

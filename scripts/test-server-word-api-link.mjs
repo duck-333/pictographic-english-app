@@ -530,6 +530,15 @@ async function main() {
     ]
     await store.replaceWords([word, ...hiddenWords])
 
+    const reviewUrl = baseUrl + '/api/admin/words?scope=review'
+    assert((await fetch(reviewUrl)).status === 401, 'review requires admin auth')
+    const review = await readJson(await fetch(reviewUrl, {
+      headers: { Authorization: `Bearer ${DEFAULT_DEV_ADMIN_API_TOKEN}` }
+    }))
+    assert(review.body.scope === 'review' && review.body.count === hiddenWords.length + 1, 'admin review includes hidden words')
+    assert((await readJson(await fetch(baseUrl + '/api/words?scope=review&q=hidden'))).body.words.length === 0,
+      'review scope cannot expand public search')
+
     for (const hiddenWord of hiddenWords) {
       const hiddenList = await readJson(await fetch(`${baseUrl}/api/words?q=${hiddenWord.word}`))
       assert(hiddenList.status === 200, `GET /api/words should return 200 for hidden query ${hiddenWord.word}`)

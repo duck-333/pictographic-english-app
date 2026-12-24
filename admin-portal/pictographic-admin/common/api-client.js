@@ -202,11 +202,19 @@ export function saveAdminWordToServer(word, options = {}) {
 }
 
 export function listPublishedAdminWords(options = {}) {
+  return listAdminWords('/api/admin/words', options)
+}
+
+export function listAdminWordsForReview(options = {}) {
+  return listAdminWords('/api/admin/words?scope=review', options)
+}
+
+function listAdminWords(path, options) {
   if (typeof fetch !== 'function') {
     return Promise.reject(new Error('Admin API is not available in this runtime.'))
   }
 
-  return fetch(buildAdminApiUrl('/api/admin/words', options), {
+  return fetch(buildAdminApiUrl(path, options), {
     method: 'GET',
     headers: buildAdminHeaders(options)
   })
